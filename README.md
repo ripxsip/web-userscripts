@@ -26,3 +26,10 @@
 - Работает на: `imdb.com/user/*/watchlist*`, `imdb.com/list/watchlist*`.
 
 Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js)
+
+### [steam-to-rutracker.user.js](steam-to-rutracker.user.js)
+
+**Steam → RuTracker** — на странице игры в Steam добавляет рядом с «Community Hub»
+кнопку «Скачать». Не одобряем.
+
+Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js)

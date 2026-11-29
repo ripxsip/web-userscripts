@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         IMDb ↔ Кинопоиск ↔ Letterboxd
 // @namespace    local.crosslink
-// @version      1.4.5
+// @version      1.4.6
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js
-// @description  Кнопки перехода между IMDb, Кинопоиском и Letterboxd и просмотра на kinokino.win
+// @description  Кнопки перехода между IMDb, Кинопоиском и Letterboxd, поиска на RuTracker и просмотра на kinokino.win
 // @match        https://www.imdb.com/title/*
 // @match        https://www.kinopoisk.ru/film/*
 // @match        https://www.kinopoisk.ru/series/*
@@ -27,8 +27,9 @@
   const KP_BTN_ID = 'crosslink-kp-btn';
   const LB_BTN_ID = 'crosslink-lb-btn';
   const WATCH_BTN_ID = 'crosslink-watch-btn';
+  const RT_BTN_ID = 'crosslink-rt-btn';
   const BAR_ID = 'crosslink-bar';
-  const ALL_BTN_IDS = [IMDB_BTN_ID, KP_BTN_ID, LB_BTN_ID, WATCH_BTN_ID];
+  const ALL_BTN_IDS = [IMDB_BTN_ID, KP_BTN_ID, LB_BTN_ID, WATCH_BTN_ID, RT_BTN_ID];
 
   const IS_KP = location.hostname.endsWith('kinopoisk.ru');
   const IS_LB = location.hostname === 'letterboxd.com' || location.hostname.endsWith('.letterboxd.com');
@@ -1096,6 +1097,34 @@
     };
   }
 
+  // «Скачать»: поиск фильма на RuTracker по названию и году. На Кинопоиске
+  // берём русское название, на IMDb — то, что видно в заголовке страницы:
+  // в рутрекерных раздачах название обычно идёт первым.
+  function rutrackerQuery() {
+    if (IS_KP) {
+      const info = kinopoiskInfo();
+      return [info.ruTitle, info.year].filter(Boolean).join(' ');
+    }
+
+    const info = searchInfo();
+    const title = (info.titles && info.titles[0]) || info.title;
+    return [title, info.year].filter(Boolean).join(' ');
+  }
+
+  function rutrackerTarget() {
+    const query = rutrackerQuery();
+    if (!query) return null;
+
+    return {
+      id: RT_BTN_ID,
+      href: `https://rutracker.org/forum/tracker.php?nm=${enc(query)}`,
+      label: 'RuTracker ↗',
+      title: 'Искать на RuTracker',
+      bg: '#2a3d52',
+      fg: '#ffffff',
+    };
+  }
+
   // Если IMDb или Letterboxd подгрузили прямую ссылку позже, заменяем поисковый
   // адрес на точную страницу.
   function upgradeTargets() {
@@ -1178,6 +1207,9 @@
 
     const watch = watchTarget();
     if (watch) targets.push(watch);
+
+    const rutracker = rutrackerTarget();
+    if (rutracker) targets.push(rutracker);
 
     return targets;
   }

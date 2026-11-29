@@ -1,0 +1,4 @@
+Version = "2026-11-29r00"
+Authors = ["ripxsip"]
+Name = "RYM Bridge"
+Description = "Local HTTP bridge on 127.0.0.1:8735 that lets a browser userscript start Soulseek searches in Nicotine+ (RateYourMusic → Nicotine+).\n\nAccepts requests from rateyourmusic.com and browser extension origins only. Disable the plugin when you do not need it."

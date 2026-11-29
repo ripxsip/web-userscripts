@@ -33,3 +33,15 @@
 кнопку «Скачать». Не одобряем.
 
 Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js)
+
+### [rym-to-nicotine/](rym-to-nicotine/)
+
+**RateYourMusic → Nicotine+** — кнопки «Искать в Nicotine+» / «Копировать» на странице
+релиза RYM и стрелка скачивания у каждого альбома в дискографии. Поиск в Soulseek
+запускает плагин Nicotine+ через локальный мост `127.0.0.1:8735`.
+
+Установка:
+
+1. Скопировать `rym-to-nicotine/nicotine-plugin/rym_bridge` в `%APPDATA%\nicotine\plugins\`
+   и включить **RYM Bridge** в Настройках → Плагины Nicotine+.
+2. Поставить userscript: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js).

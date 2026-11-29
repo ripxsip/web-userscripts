@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         RateYourMusic → Nicotine+
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.1.2
+// @version      1.1.3
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
-// @description  Sends RateYourMusic releases to the local RYM Bridge plugin in Nicotine+ and YouTube: buttons on release pages, a download arrow next to every discography title on artist pages.
+// @description  Sends RateYourMusic releases to the local RYM Bridge plugin in Nicotine+, YouTube and Spotify: buttons on release pages, a download arrow next to every discography title on artist pages.
 // @author       ripxsip
 // @match        https://rateyourmusic.com/release/*
 // @match        https://rateyourmusic.com/artist/*
@@ -331,6 +331,11 @@
     return 'https://www.youtube.com/results?search_query=' + encodeURIComponent(term);
   }
 
+  // Windows/macOS protocol handler: the desktop app opens its search view.
+  function spotifySearchHref(term) {
+    return 'spotify:search:' + encodeURIComponent(term);
+  }
+
   function buildPanel() {
     const panel = document.createElement('div');
     panel.id = PANEL_ID;
@@ -369,12 +374,29 @@
       youtube.href = youtubeSearchHref(term);
     });
 
+    // Custom protocol: a real link (not fetch) — the OS hands it to the Spotify app.
+    const spotify = document.createElement('a');
+    spotify.textContent = 'Открыть в Spotify';
+    spotify.title = 'Найти исполнителя и альбом в Spotify';
+    spotify.href = initialTerm ? spotifySearchHref(initialTerm) : 'spotify:search:';
+    spotify.addEventListener('click', function (event) {
+      const term = getReleaseTerm();
+
+      if (!term) {
+        event.preventDefault();
+        setPanelStatus(panel, 'Не удалось определить исполнителя и альбом');
+        return;
+      }
+
+      spotify.href = spotifySearchHref(term);
+    });
+
     const status = document.createElement('span');
     status.className = 'rym-nicotine-status';
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
 
-    panel.append(search, copy, youtube, status);
+    panel.append(search, copy, youtube, spotify, status);
     return panel;
   }
 

@@ -1,2 +1,28 @@
 # web-userscripts
-Набор полезных userscripts для violentmonkey
+
+Набор полезных userscripts для Violentmonkey (работают и в Tampermonkey).
+
+## Скрипты
+
+### [imdb-kinopoisk-letterboxd-link.user.js](imdb-kinopoisk-letterboxd-link.user.js)
+
+**IMDb ↔ Кинопоиск ↔ Letterboxd** — на страницах фильмов IMDb, Кинопоиска и Letterboxd
+добавляет панель с кнопками перехода на тот же фильм на двух других сайтах,
+а также кнопку «Смотреть онлайн» (поиск фильма на kinokino.win).
+
+- Сам находит ID фильма на связанных сайтах: IMDb ID из URL, Wikidata и поиска,
+  Кинопоиск — через поиск, Letterboxd — через `/imdb/<id>/`.
+
+Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js)
+
+### [imdb-watchlist-pick-random.user.js](imdb-watchlist-pick-random.user.js)
+
+**IMDb Watchlist — Pick Random** — добавляет кнопку «Pick random» слева от
+«List order» на странице watchlist IMDb и открывает случайный фильм или сериал
+из списка.
+
+- Подхватывает весь список, а не только первую страницу: если в watchlist больше
+  250 тайтлов, скроллит список, пока IMDb не догрузит остальные.
+- Работает на: `imdb.com/user/*/watchlist*`, `imdb.com/list/watchlist*`.
+
+Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js)

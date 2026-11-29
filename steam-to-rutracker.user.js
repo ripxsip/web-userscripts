@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.0.1
+// @version      1.0.2
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search for the game title.
@@ -57,10 +57,12 @@
     const style = document.createElement('style');
     style.id = BTN_ID + '-style';
     style.textContent =
-      '#' + BTN_ID + '{vertical-align:middle;text-decoration:none;margin-left:8px;}' +
+      '#' + BTN_ID + '{text-decoration:none;margin-left:8px;}' +
       // Keep the icon inside Steam's span so its 15px side padding is symmetric.
-      '#' + BTN_ID + ' > span{display:inline-flex;align-items:center;gap:6px;}' +
-      '#' + BTN_ID + ' svg{flex:none;}' +
+      // No flex here: an inline-flex span shifts the whole button off the text
+      // baseline, and the button no longer lines up with "Community Hub".
+      '#' + BTN_ID + ' > span{white-space:nowrap;}' +
+      '#' + BTN_ID + ' svg{display:inline-block;vertical-align:middle;margin-right:6px;margin-top:-2px;}' +
       '#appHubAppName + #' + BTN_ID + '{margin:10px 0 0;}' +
       '#' + BTN_ID + '.steam-rutracker-float{position:fixed;top:10px;right:10px;margin:0;' +
       'z-index:2147483647;box-shadow:0 2px 10px rgba(0,0,0,.4);}';

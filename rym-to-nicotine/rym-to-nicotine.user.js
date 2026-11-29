@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         RateYourMusic → Nicotine+
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.1.1
+// @version      1.1.2
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
-// @description  Sends RateYourMusic releases to the local RYM Bridge plugin in Nicotine+: buttons on release pages, a download arrow next to every discography title on artist pages.
+// @description  Sends RateYourMusic releases to the local RYM Bridge plugin in Nicotine+ and YouTube: buttons on release pages, a download arrow next to every discography title on artist pages.
 // @author       ripxsip
 // @match        https://rateyourmusic.com/release/*
 // @match        https://rateyourmusic.com/artist/*
@@ -192,7 +192,8 @@
       // release page panel
       '#' + PANEL_ID + '{display:flex;align-items:center;flex-wrap:wrap;gap:8px;',
       'margin:10px 0 0;font-size:13px;line-height:1.4;}',
-      '#' + PANEL_ID + ' button{font:inherit;padding:6px 12px;border-radius:4px;cursor:pointer;',
+      '#' + PANEL_ID + ' button, #' + PANEL_ID + ' a{font:inherit;padding:6px 12px;border-radius:4px;',
+      'cursor:pointer;text-decoration:none;box-sizing:border-box;',
       'border:1px solid rgba(255,255,255,.22);background:rgba(255,255,255,.07);color:inherit;}',
       '#' + PANEL_ID + ' .rym-nicotine-status{font-size:12px;opacity:.75;}',
       '#' + PANEL_ID + ' .rym-nicotine-status:empty{display:none;}',
@@ -326,6 +327,10 @@
     }
   }
 
+  function youtubeSearchHref(term) {
+    return 'https://www.youtube.com/results?search_query=' + encodeURIComponent(term);
+  }
+
   function buildPanel() {
     const panel = document.createElement('div');
     panel.id = PANEL_ID;
@@ -344,12 +349,32 @@
       handleReleaseCopy(panel);
     });
 
+    // Обычная ссылка, а не fetch: браузер откроет YouTube в новой вкладке.
+    const youtube = document.createElement('a');
+    youtube.textContent = 'Открыть на YouTube';
+    youtube.target = '_blank';
+    youtube.rel = 'noopener noreferrer';
+    youtube.title = 'Найти исполнителя и альбом на YouTube';
+    const initialTerm = getReleaseTerm();
+    youtube.href = initialTerm ? youtubeSearchHref(initialTerm) : 'https://www.youtube.com/';
+    youtube.addEventListener('click', function (event) {
+      const term = getReleaseTerm();
+
+      if (!term) {
+        event.preventDefault();
+        setPanelStatus(panel, 'Не удалось определить исполнителя и альбом');
+        return;
+      }
+
+      youtube.href = youtubeSearchHref(term);
+    });
+
     const status = document.createElement('span');
     status.className = 'rym-nicotine-status';
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
 
-    panel.append(search, copy, status);
+    panel.append(search, copy, youtube, status);
     return panel;
   }
 

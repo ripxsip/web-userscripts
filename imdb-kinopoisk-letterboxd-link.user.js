@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         IMDb ↔ Кинопоиск ↔ Letterboxd
 // @namespace    local.crosslink
-// @version      1.4.4
+// @version      1.4.5
+// @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js
+// @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js
 // @description  Кнопки перехода между IMDb, Кинопоиском и Letterboxd и просмотра на kinokino.win
 // @match        https://www.imdb.com/title/*
 // @match        https://www.kinopoisk.ru/film/*

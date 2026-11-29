@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         RateYourMusic → Nicotine+
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.1.0
+// @version      1.1.1
+// @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
+// @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
 // @description  Sends RateYourMusic releases to the local RYM Bridge plugin in Nicotine+: buttons on release pages, a download arrow next to every discography title on artist pages.
 // @author       ripxsip
 // @match        https://rateyourmusic.com/release/*

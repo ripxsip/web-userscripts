@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         IMDb Watchlist — Pick Random
 // @namespace    https://github.com/imdb-watchlist-pick-random
-// @version      1.0.0
+// @version      1.0.1
+// @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js
+// @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js
 // @description  Adds a "Pick random" button next to "List order" on an IMDb watchlist and opens a random movie or TV show from the list.
 // @author       OpenCode
 // @match        https://www.imdb.com/user/*/watchlist*

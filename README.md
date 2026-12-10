@@ -18,12 +18,15 @@
 ### [imdb-watchlist-pick-random.user.js](imdb-watchlist-pick-random.user.js)
 
 **IMDb Watchlist — Pick Random** — добавляет кнопку «Pick random» слева от
-«List order» на странице watchlist IMDb и открывает случайный фильм или сериал
-из списка.
+сортировки на странице watchlist IMDb, в любом списке и в чартах (Top 250,
+Top 250 TV, box office и т.д.) и открывает случайный фильм или сериал из списка.
 
 - Подхватывает весь список, а не только первую страницу: если в watchlist больше
   250 тайтлов, скроллит список, пока IMDb не догрузит остальные.
-- Работает на: `imdb.com/user/*/watchlist*`, `imdb.com/list/watchlist*`.
+- В чартах и списках учитывает текущую сортировку и фильтры — рандомит только
+  то, что реально показано на странице.
+- Работает на: `imdb.com/user/*/watchlist*`, `imdb.com/list/*`,
+  `imdb.com/chart/*`.
 
 Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js)
 

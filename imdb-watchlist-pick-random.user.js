@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         IMDb Watchlist — Pick Random
 // @namespace    https://github.com/imdb-watchlist-pick-random
-// @version      1.0.1
+// @version      1.1.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js
-// @description  Adds a "Pick random" button next to "List order" on an IMDb watchlist and opens a random movie or TV show from the list.
+// @description  Adds a "Pick random" button next to the sort control on an IMDb watchlist, chart (Top 250) or any list, and opens a random movie or TV show from it.
 // @author       OpenCode
 // @match        https://www.imdb.com/user/*/watchlist*
-// @match        https://www.imdb.com/list/watchlist*
+// @match        https://www.imdb.com/list/*
+// @match        https://www.imdb.com/chart/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=imdb.com
 // @grant        none
 // @run-at       document-idle
@@ -20,6 +21,13 @@
   const BTN_ID = 'imdb-pick-random';
   const STATUS_ID = 'imdb-pick-random-status';
   const TITLE_URL = 'https://www.imdb.com/title/';
+
+  // The main column of a watchlist/list or a chart page. Scoping to it keeps
+  // sidebar recommendations and ads out of the random pool.
+  const LIST_ROOT_SELECTOR =
+    '[data-testid="list-page-mc-list-content"], [data-testid="chart-layout-main-column"]';
+
+  const CHART_ROOT_SELECTOR = '[data-testid="chart-layout-main-column"]';
 
   // A small die icon, drawn in currentColor so it matches IMDb's light/dark themes.
   const DICE_ICON =
@@ -44,18 +52,22 @@
     }
   }
 
-  // IMDb puts the first batch of list items into __NEXT_DATA__ before rendering.
-  // This works for every view mode (detailed, grid and compact).
-  function getListSearch() {
+  // Watchlists and custom lists keep their first batch in mainColumnData.*,
+  // chart pages (Top 250, Top 250 TV, box office, ...) use pageData.chartTitles.
+  function getListData() {
     const data = getNextData();
     const pageProps = data && data.props && data.props.pageProps;
-    const main = pageProps && pageProps.mainColumnData;
+    if (!pageProps) return { search: null, total: null };
+
+    const main = pageProps.mainColumnData;
     const list = main && (main.predefinedList || main.list || main.titleList);
-    const search = list && list.titleListItemSearch;
+    const listSearch = list && list.titleListItemSearch;
+    const chartTitles = pageProps.pageData && pageProps.pageData.chartTitles;
+    const search = listSearch || chartTitles || null;
 
     return {
-      search: search || null,
-      total: (search && search.total) || (pageProps && pageProps.totalItems) || null
+      search: search,
+      total: (search && search.total) || pageProps.totalItems || null
     };
   }
 
@@ -76,14 +88,19 @@
     return ids;
   }
 
+  function pageKind() {
+    if (document.querySelector(CHART_ROOT_SELECTOR)) return 'chart';
+    if (/\/watchlist\b/.test(window.location.pathname)) return 'watchlist';
+    return 'list';
+  }
+
   function listRoot() {
-    return document.querySelector('[data-testid="list-page-mc-list-content"]') ||
-      document.documentElement;
+    return document.querySelector(LIST_ROOT_SELECTOR) || document.documentElement;
   }
 
   function idsFromDom() {
     const ids = new Set();
-    const root = document.querySelector('[data-testid="list-page-mc-list-content"]');
+    const root = document.querySelector(LIST_ROOT_SELECTOR);
     const links = root
       ? root.querySelectorAll('a[href*="/title/tt"]')
       : document.querySelectorAll(
@@ -100,10 +117,16 @@
   }
 
   function totalFromPage() {
-    const el = document.querySelector('[data-testid="list-page-mc-total-items"]');
+    const el = document.querySelector(
+      '[data-testid="list-page-mc-total-items"], [data-testid="chart-layout-total-items"]'
+    );
     if (!el) return null;
-    const match = el.textContent.match(/([\d,]+)/);
-    return match ? parseInt(match[1].replace(/,/g, ''), 10) : null;
+
+    // "250 Titles" and "1-250 of 300 titles" both end with the total.
+    const numbers = el.textContent.match(/\d[\d,]*/g);
+    if (!numbers) return null;
+
+    return parseInt(numbers[numbers.length - 1].replace(/,/g, ''), 10);
   }
 
   function uniqueIds(ids) {
@@ -153,14 +176,24 @@
     el.textContent = text;
   }
 
-  // The initial page payload holds up to 250 titles. If the list is longer,
-  // scroll the list to make IMDb's infinite loader fetch the remaining ones.
+  // Charts render every title at once. Watchlists and long lists start with a
+  // first batch and load the rest while scrolling, so we accumulate DOM ids.
+  // The DOM is preferred over __NEXT_DATA__ because it reflects the current
+  // sort order and filters.
   async function collectIds() {
-    const list = getListSearch();
+    const list = getListData();
     const search = list.search;
-    const expected = list.total || totalFromPage() || null;
+    const expected = totalFromPage() || list.total || null;
 
-    let ids = uniqueIds(idsFromSearch(search));
+    let ids = uniqueIds(idsFromDom());
+
+    if (document.querySelector(CHART_ROOT_SELECTOR)) {
+      return ids.length ? ids : uniqueIds(idsFromSearch(search));
+    }
+
+    // Before React renders the list, fall back to the page payload.
+    if (!ids.length) ids = uniqueIds(idsFromSearch(search));
+
     const seen = new Set(ids);
     const hasNextPage = !!(search && search.pageInfo && search.pageInfo.hasNextPage);
 
@@ -172,7 +205,7 @@
       for (let attempt = 0; attempt < 120; attempt++) {
         if (expected !== null && seen.size >= expected) break;
 
-        setStatus('Loading watchlist… ' + seen.size + (expected ? ' / ' + expected : ''));
+        setStatus('Loading ' + pageKind() + '… ' + seen.size + (expected ? ' / ' + expected : ''));
 
         root.scrollIntoView({ block: 'end' });
         window.scrollTo(0, document.documentElement.scrollHeight);
@@ -191,9 +224,6 @@
 
       ids = Array.from(seen);
     }
-
-    // Fallback for pages where __NEXT_DATA__ does not contain the list.
-    if (!ids.length) ids = idsFromDom();
 
     return uniqueIds(ids);
   }
@@ -234,7 +264,7 @@
       const ids = await collectIds();
 
       if (!ids.length) {
-        throw new Error('No titles found in this watchlist.');
+        throw new Error('No titles found in this ' + pageKind() + '.');
       }
 
       const id = ids[randomIndex(ids.length)];
@@ -259,9 +289,11 @@
     if (document.getElementById(BTN_ID)) return;
 
     const sortContainer = document.querySelector('[data-testid="sort-container"]');
-    const sortSelect = document.getElementById('sort-by-selector');
+    if (!sortContainer) return;
 
-    if (!sortContainer || !sortSelect) return;
+    // The sort control is present on watchlists, custom lists and chart pages.
+    const sortSelect = sortContainer.querySelector('#sort-by-selector, [data-testid="sort-by-select"]');
+    if (!sortSelect) return;
 
     const button = document.createElement('button');
     button.id = BTN_ID;
@@ -278,8 +310,8 @@
       'ipc-text-button'
     ].join(' ');
     button.style.cssText = 'margin-right:8px;flex-shrink:0;white-space:nowrap;';
-    button.title = 'Pick a random title from this watchlist';
-    button.setAttribute('aria-label', 'Pick a random title from this watchlist');
+    button.title = 'Pick a random title from this ' + pageKind();
+    button.setAttribute('aria-label', 'Pick a random title from this ' + pageKind());
     button.innerHTML = DICE_ICON + '<span class="ipc-btn__text">Pick random</span>';
     button.addEventListener('click', pickRandomTitle);
 

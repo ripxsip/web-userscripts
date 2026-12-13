@@ -47,7 +47,7 @@ Top 250 TV, box office и т.д.) и открывает случайный фи�
   (`.dev_row`/`.subtitle`/`.summary`), поэтому наследуют шрифт, цвет и uppercase-лейблы
   Steam; для узкой (responsive) вёрстки те же данные добавляются в `#appHeaderGridContainer`.
 - Работает и на страницах DLC (тип `dlc` в `appdetails`): показывается время самого DLC.
-- `ALL DLC` = сумма основного сюжета всех DLC игры из выдачи HLTB, подтверждённых
+- `ALL DLC` = сумма «Main + extras» всех DLC игры из выдачи HLTB, подтверждённых
   их `game_parent` (или `profile_steam` из списка DLC игры в Steam). Если HLTB не знает
   DLC игры (например, Skyrim SE — DLC уже в составе), строки нет.
 - Результат кешируется в `localStorage` на 30 дней, «не найдено» — на 3 дня.

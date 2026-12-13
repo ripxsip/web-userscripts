@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.3.1
+// @version      1.3.2
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -98,7 +98,7 @@
   const HLTB = 'https://howlongtobeat.com';
   const HLTB_TOKEN_URL = HLTB + '/api/search/site/init';
   const HLTB_SEARCH_URL = HLTB + '/api/search/site';
-  const CACHE_PREFIX = 'steam-hltb3:';
+  const CACHE_PREFIX = 'steam-hltb4:';
   const CACHE_MAX_AGE = 30 * 24 * 3600 * 1000; // playtimes barely move, keep them long
   const CACHE_MISS_AGE = 3 * 24 * 3600 * 1000;
   const CACHE_RATE_AGE = 3600 * 1000;
@@ -379,7 +379,7 @@
   }
 
   // HLTB has no "all DLC" metric, but every story DLC gets its own entry, so the
-  // total is the sum of those entries that belong to the game. See dlcTotal().
+  // total is the sum of their "main + extras" times for the DLCs of this game.
   function titlePrefixes(name) {
     const stripped = cleanName(
       name
@@ -400,7 +400,7 @@
         const title = normTitle(entry.game_name);
         return (
           entry.game_type === 'dlc' &&
-          entry.comp_main > 0 &&
+          entry.comp_plus > 0 &&
           prefixes.some(function (prefix) { return title.indexOf(prefix) === 0; })
         );
       })
@@ -416,7 +416,7 @@
             const mine =
               page.parent === String(base.id) ||
               (page.steam !== '0' && steamIds.indexOf(page.steam) !== -1);
-            return mine ? total + (page.main || candidate.comp_main) : total;
+            return mine ? total + (page.plus || candidate.comp_plus) : total;
           });
       });
     }, Promise.resolve(0));

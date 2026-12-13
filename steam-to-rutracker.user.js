@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.1.0
+// @version      1.2.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, and shows HowLongToBeat playtimes next to it.
@@ -20,6 +20,10 @@
 
   const BTN_ID = 'steam-rutracker-btn';
   const PILL_ID = 'steam-hltb-times';
+  const ROW_MAIN_ID = 'steam-hltb-row-main';
+  const ROW_PLUS_ID = 'steam-hltb-row-plus';
+  const GRID_MAIN_ID = 'steam-hltb-grid-main';
+  const GRID_PLUS_ID = 'steam-hltb-grid-plus';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
   const LABEL = 'Скачать';
 
@@ -429,30 +433,121 @@
     return hours >= 1 ? hours + ' ч' : Math.round(seconds / 60) + ' мин';
   }
 
-  function renderTimes(record) {
-    if (!record || !record.main || document.getElementById(PILL_ID)) return;
+  function hltbLink(record, value, title) {
+    const link = document.createElement('a');
+    link.href = HLTB + '/game/' + record.id;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = title;
+    link.textContent = value;
+    return link;
+  }
 
-    const btn = document.getElementById(BTN_ID);
-    // Age-gate fallback is a floating button; there is no room for a pill there.
-    if (btn && btn.classList.contains('steam-rutracker-float')) return;
+  // Copy of Steam's own row markup ("Разработчик: ..."): the .dev_row/.subtitle/
+  // .summary classes bring the uppercase 10px label, the flex layout and colors.
+  function glanceRow(id, label, record, value, title) {
+    const row = document.createElement('div');
+    row.className = 'dev_row';
+    row.id = id;
+
+    const name = document.createElement('div');
+    name.className = 'subtitle column';
+    name.textContent = label;
+
+    const cell = document.createElement('div');
+    cell.className = 'summary column';
+    cell.appendChild(hltbLink(record, value, title));
+
+    row.appendChild(name);
+    row.appendChild(cell);
+    return row;
+  }
+
+  // Narrow layouts drop .release_date/.dev_row and show #appHeaderGridContainer
+  // instead, so the same data has to exist as a grid cell pair there too.
+  function gridPair(id, label, record, value, title) {
+    const name = document.createElement('div');
+    name.className = 'grid_label';
+    name.id = id + '-label';
+    name.textContent = label;
+
+    const cell = document.createElement('div');
+    cell.className = 'grid_content';
+    cell.id = id;
+    cell.appendChild(hltbLink(record, value, title));
+    return [name, cell];
+  }
+
+  function renderTimes(record) {
+    if (!record || !record.main) return;
 
     const main = formatTime(record.main);
     if (!main) return;
 
+    const plus = formatTime(record.plus);
+    const hint =
+      'HowLongToBeat — «' + (record.name || '') + '»\n' +
+      'Сюжет: ' + main +
+      (plus ? '\nСюжет + побочные задания: ' + plus : '') +
+      '\nОткрыть на HowLongToBeat';
+    let placed = false;
+
+    const column = document.querySelector('.glance_ctn_responsive_left');
+    if (column) {
+      placed = true;
+      if (!document.getElementById(ROW_MAIN_ID)) {
+        const rows = [glanceRow(ROW_MAIN_ID, 'Прохождение:', record, main, hint)];
+        if (plus) rows.push(glanceRow(ROW_PLUS_ID, 'С побочными:', record, plus, hint));
+
+        // Right after "Дата выхода", like the rows Steam puts there itself.
+        let previous = column.querySelector('.release_date');
+        rows.forEach(function (row) {
+          if (previous && previous.parentNode === column) {
+            previous = previous.insertAdjacentElement('afterend', row);
+          } else {
+            column.appendChild(row);
+            previous = row;
+          }
+        });
+      }
+    }
+
+    const grid = document.getElementById('appHeaderGridContainer');
+    if (grid) {
+      placed = true;
+      if (!document.getElementById(GRID_MAIN_ID)) {
+        gridPair(GRID_MAIN_ID, 'Прохождение', record, main, hint).forEach(function (node) {
+          grid.appendChild(node);
+        });
+        if (plus) {
+          gridPair(GRID_PLUS_ID, 'С побочными', record, plus, hint).forEach(function (node) {
+            grid.appendChild(node);
+          });
+        }
+      }
+    }
+
+    if (!placed) renderPill(record, main, plus, hint);
+  }
+
+  // Pages without the store's right column (age gate and the like): nothing to
+  // style, so fall back to a small line next to the download button.
+  function renderPill(record, main, plus, hint) {
+    if (document.getElementById(PILL_ID)) return;
+
+    const btn = document.getElementById(BTN_ID);
+    // The age-gate fallback is a floating button; there is no room for a pill there.
+    if (btn && btn.classList.contains('steam-rutracker-float')) return;
+
     const header = document.querySelector('.apphub_OtherSiteInfo');
     const heading = document.querySelector('#appHubAppName, .apphub_AppName');
-    const plus = formatTime(record.plus);
 
     const pill = document.createElement('a');
     pill.id = PILL_ID;
     pill.href = HLTB + '/game/' + record.id;
     pill.target = '_blank';
     pill.rel = 'noopener noreferrer';
-    pill.title =
-      'HowLongToBeat — «' + (record.name || '') + '»\n' +
-      'Сюжет: ' + main +
-      (plus ? '\nСюжет + побочные задания: ' + plus : '') +
-      '\nОткрыть на HowLongToBeat';
+    pill.title = hint;
     pill.innerHTML = CLOCK;
 
     const text = document.createElement('span');
@@ -466,11 +561,10 @@
   }
 
   function ensureTimes() {
-    if (document.getElementById(PILL_ID)) return;
     const appid = getAppId();
     if (!appid) return;
     if (typeof GM_xmlhttpRequest !== 'function') return;
-    if (!document.querySelector('.apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
+    if (!document.querySelector('.glance_ctn, .apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
 
     getHltb(appid)
       .then(renderTimes)

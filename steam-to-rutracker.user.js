@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.3.0
+// @version      1.3.1
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -98,7 +98,7 @@
   const HLTB = 'https://howlongtobeat.com';
   const HLTB_TOKEN_URL = HLTB + '/api/search/site/init';
   const HLTB_SEARCH_URL = HLTB + '/api/search/site';
-  const CACHE_PREFIX = 'steam-hltb2:';
+  const CACHE_PREFIX = 'steam-hltb3:';
   const CACHE_MAX_AGE = 30 * 24 * 3600 * 1000; // playtimes barely move, keep them long
   const CACHE_MISS_AGE = 3 * 24 * 3600 * 1000;
   const CACHE_RATE_AGE = 3600 * 1000;
@@ -378,8 +378,8 @@
     return record;
   }
 
-  // HLTB has no "with all DLC" metric, but every story DLC gets its own entry, so
-  // the total is the base game plus each DLC that Steams lists for this app.
+  // HLTB has no "all DLC" metric, but every story DLC gets its own entry, so the
+  // total is the sum of those entries that belong to the game. See dlcTotal().
   function titlePrefixes(name) {
     const stripped = cleanName(
       name
@@ -445,7 +445,7 @@
       if (!wantsDlc && record.main) {
         const extra = await dlcTotal(pool, record, details);
         if (extra > 0) {
-          record.all = record.main + extra;
+          record.all = extra;
           cacheWrite(appid, record);
         }
       }
@@ -557,7 +557,7 @@
       'HowLongToBeat — “' + (record.name || '') + '”\n' +
       'Main story: ' + main +
       (plus ? '\nMain + extras: ' + plus : '') +
-      (all ? '\nMain + all DLC: ' + all : '') +
+      (all ? '\nAll DLC: ' + all : '') +
       '\nOpen on HowLongToBeat';
     let placed = false;
 
@@ -567,7 +567,7 @@
       if (!document.getElementById(ROW_MAIN_ID)) {
         const rows = [glanceRow(ROW_MAIN_ID, 'Main story:', record, main, hint)];
         if (plus) rows.push(glanceRow(ROW_PLUS_ID, 'Main + extras:', record, plus, hint));
-        if (all) rows.push(glanceRow(ROW_ALL_ID, 'Main + all DLC:', record, all, hint));
+        if (all) rows.push(glanceRow(ROW_ALL_ID, 'All DLC:', record, all, hint));
 
         // Right after "Дата выхода", like the rows Steam puts there itself.
         let previous = column.querySelector('.release_date');
@@ -588,7 +588,7 @@
       if (!document.getElementById(GRID_MAIN_ID)) {
         const pairs = [gridPair(GRID_MAIN_ID, 'Main story', record, main, hint)];
         if (plus) pairs.push(gridPair(GRID_PLUS_ID, 'Main + extras', record, plus, hint));
-        if (all) pairs.push(gridPair(GRID_ALL_ID, 'Main + all DLC', record, all, hint));
+        if (all) pairs.push(gridPair(GRID_ALL_ID, 'All DLC', record, all, hint));
 
         pairs.forEach(function (pair) {
           pair.forEach(function (node) { grid.appendChild(node); });
@@ -623,7 +623,7 @@
     text.textContent =
       'Main story ' + main +
       (plus ? ' · Main + extras ' + plus : '') +
-      (all ? ' · + all DLC ' + all : '');
+      (all ? ' · All DLC ' + all : '');
     pill.appendChild(text);
 
     addStyle();

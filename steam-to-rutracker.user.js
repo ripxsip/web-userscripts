@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.3.2
+// @version      1.4.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -89,7 +89,11 @@
       '#' + PILL_ID + '{display:inline-block;margin-left:12px;vertical-align:middle;' +
       'font-size:11px;line-height:1.3;color:#8f98a0;text-decoration:none;white-space:nowrap;}' +
       '#' + PILL_ID + ':hover{color:#c6d4df;}' +
-      '#' + PILL_ID + ' svg{display:inline-block;vertical-align:-2px;margin-right:4px;}';
+      '#' + PILL_ID + ' svg{display:inline-block;vertical-align:-2px;margin-right:4px;}' +
+      // Placeholder state: rows and the pill exist at full size while the lookup
+      // runs, so the right column does not jump when the numbers land.
+      '.steam-hltb-pending{color:#8f98a0;opacity:.65;cursor:default;}' +
+      '#' + PILL_ID + '.steam-hltb-pending:hover{color:#8f98a0;}';
     document.head.appendChild(style);
   }
 
@@ -98,7 +102,7 @@
   const HLTB = 'https://howlongtobeat.com';
   const HLTB_TOKEN_URL = HLTB + '/api/search/site/init';
   const HLTB_SEARCH_URL = HLTB + '/api/search/site';
-  const CACHE_PREFIX = 'steam-hltb4:';
+  const CACHE_PREFIX = 'steam-hltb5:';
   const CACHE_MAX_AGE = 30 * 24 * 3600 * 1000; // playtimes barely move, keep them long
   const CACHE_MISS_AGE = 3 * 24 * 3600 * 1000;
   const CACHE_RATE_AGE = 3600 * 1000;
@@ -440,15 +444,25 @@
     });
     if (!ranked.length) return null;
 
+    // Two passes: the base entry is known long before the DLC total is summed,
+    // so the first rows are handed to the page right away instead of waiting for
+    // the slower DLC lookups.
     async function finish(game, page) {
       const record = makeRecord(game, page, appid);
+      publish(record);
+
       if (!wantsDlc && record.main) {
-        const extra = await dlcTotal(pool, record, details);
-        if (extra > 0) {
-          record.all = extra;
-          cacheWrite(appid, record);
+        try {
+          const extra = await dlcTotal(pool, record, details);
+          if (extra > 0) record.all = extra;
+        } catch (error) {
+          /* keep the two rows already shown; "All DLC" just stays missing */
         }
       }
+
+      record.dlcDone = true;
+      cacheWrite(appid, record);
+      if (record.all) publish(record);
       return record;
     }
 
@@ -475,7 +489,19 @@
 
   function getHltb(appid) {
     const cached = cacheRead(appid);
-    if (cached) return Promise.resolve(cached.main ? cached : null);
+    if (cached) {
+      if (!cached.main) return Promise.resolve(null);
+
+      // A record saved before the DLC pass finished (tab closed mid-lookup) still
+      // shows its two rows; the total is completed by a background pass.
+      if (!cached.dlcDone && !lookup) {
+        lookup = resolveHltb(appid).catch(function (error) {
+          console.debug('[steam-hltb]', error && (error.message || error));
+          return null;
+        });
+      }
+      return Promise.resolve(cached);
+    }
 
     if (!lookup) {
       lookup = resolveHltb(appid)
@@ -500,6 +526,17 @@
     return minutes + (minutes === 1 ? ' minute' : ' minutes');
   }
 
+  // ---------------------------------------------------------------- rendering
+
+  const PENDING = '…';
+  // Rows and grid cells are addressed by id, so the order they are created in
+  // never matters: each one is placed relative to the ones that already exist.
+  const ROW_ORDER = [ROW_MAIN_ID, ROW_PLUS_ID, ROW_ALL_ID];
+
+  // True until the lookup produces a final answer: skeletons are only allowed
+  // before that point, otherwise a row removed for having no data comes back.
+  let awaiting = true;
+
   function hltbLink(record, value, title) {
     const link = document.createElement('a');
     link.href = HLTB + '/game/' + record.id;
@@ -510,9 +547,33 @@
     return link;
   }
 
+  function setCell(cell, record, value, title) {
+    if (!cell) return;
+
+    const link = cell.querySelector('a');
+    if (!value) {
+      // A filled row never downgrades back to a placeholder.
+      if (link || cell.querySelector('.steam-hltb-pending')) return;
+      const dot = document.createElement('span');
+      dot.className = 'steam-hltb-pending';
+      dot.textContent = PENDING;
+      cell.textContent = '';
+      cell.appendChild(dot);
+      return;
+    }
+
+    if (link && link.textContent === value) {
+      if (link.title !== title) link.title = title;
+      return;
+    }
+
+    cell.textContent = '';
+    cell.appendChild(hltbLink(record, value, title));
+  }
+
   // Copy of Steam's own row markup ("Разработчик: ..."): the .dev_row/.subtitle/
   // .summary classes bring the uppercase 10px label, the flex layout and colors.
-  function glanceRow(id, label, record, value, title) {
+  function glanceRow(id, label) {
     const row = document.createElement('div');
     row.className = 'dev_row';
     row.id = id;
@@ -523,16 +584,55 @@
 
     const cell = document.createElement('div');
     cell.className = 'summary column';
-    cell.appendChild(hltbLink(record, value, title));
 
     row.appendChild(name);
     row.appendChild(cell);
     return row;
   }
 
+  // Right after "Дата выхода", and always in main → extras → all-DLC order even
+  // when a later row lands first.
+  function placeRow(column, row) {
+    const self = ROW_ORDER.indexOf(row.id);
+
+    for (let index = self + 1; index < ROW_ORDER.length; index += 1) {
+      const next = document.getElementById(ROW_ORDER[index]);
+      if (next && next.parentNode === column) {
+        next.insertAdjacentElement('beforebegin', row);
+        return;
+      }
+    }
+
+    let anchor = column.querySelector('.release_date');
+    for (let index = 0; index < self; index += 1) {
+      const node = document.getElementById(ROW_ORDER[index]);
+      if (node && node.parentNode === column) anchor = node;
+    }
+
+    if (anchor && anchor.parentNode === column) anchor.insertAdjacentElement('afterend', row);
+    else column.appendChild(row);
+  }
+
+  function placeRowValue(column, id, label, record, value, hint, final) {
+    let row = document.getElementById(id);
+    if (row && row.parentNode !== column) row = null;
+
+    if (!value) {
+      // The placeholder has done its job once we know there is no such metric.
+      if (row && final && !row.querySelector('a')) row.remove();
+      return;
+    }
+
+    if (!row) {
+      row = glanceRow(id, label);
+      placeRow(column, row);
+    }
+    setCell(row.querySelector('.summary.column'), record, value, hint);
+  }
+
   // Narrow layouts drop .release_date/.dev_row and show #appHeaderGridContainer
   // instead, so the same data has to exist as a grid cell pair there too.
-  function gridPair(id, label, record, value, title) {
+  function gridPair(id, label) {
     const name = document.createElement('div');
     name.className = 'grid_label';
     name.id = id + '-label';
@@ -541,15 +641,94 @@
     const cell = document.createElement('div');
     cell.className = 'grid_content';
     cell.id = id;
-    cell.appendChild(hltbLink(record, value, title));
     return [name, cell];
   }
 
-  function renderTimes(record) {
-    if (!record || !record.main) return;
+  function placeGridValue(grid, id, label, record, value, hint, final) {
+    let cell = document.getElementById(id);
+    if (!cell && value) {
+      const pair = gridPair(id, label);
+      grid.appendChild(pair[0]);
+      grid.appendChild(pair[1]);
+      cell = pair[1];
+    }
+    if (!cell) return;
+
+    if (!value) {
+      if (final && !cell.querySelector('a')) {
+        const caption = document.getElementById(id + '-label');
+        if (caption) caption.remove();
+        cell.remove();
+      }
+      return;
+    }
+    setCell(cell, record, value, hint);
+  }
+
+  // Placeholder rows go in before the first request, so the column keeps its
+  // height and the numbers replace text in place instead of pushing the layout.
+  function renderPending() {
+    if (!awaiting) return;
+
+    const column = document.querySelector('.glance_ctn_responsive_left');
+    if (column) {
+      [
+        [ROW_MAIN_ID, 'Main story:'],
+        [ROW_PLUS_ID, 'Main + extras:'],
+      ].forEach(function (entry) {
+        let row = document.getElementById(entry[0]);
+        if (row && row.parentNode !== column) row = null;
+        if (!row) {
+          row = glanceRow(entry[0], entry[1]);
+          placeRow(column, row);
+        }
+        setCell(row.querySelector('.summary.column'), null, '', '');
+      });
+    }
+
+    const grid = document.getElementById('appHeaderGridContainer');
+    if (grid) {
+      [
+        [GRID_MAIN_ID, 'Main story'],
+        [GRID_PLUS_ID, 'Main + extras'],
+      ].forEach(function (entry) {
+        let cell = document.getElementById(entry[0]);
+        if (!cell) {
+          const pair = gridPair(entry[0], entry[1]);
+          grid.appendChild(pair[0]);
+          grid.appendChild(pair[1]);
+          cell = pair[1];
+        }
+        setCell(cell, null, '', '');
+      });
+    }
+
+    if (!column && !grid) ensurePill();
+  }
+
+  function clearPending() {
+    ROW_ORDER.forEach(function (id) {
+      const row = document.getElementById(id);
+      if (row && !row.querySelector('a')) row.remove();
+    });
+
+    [GRID_MAIN_ID, GRID_PLUS_ID, GRID_ALL_ID].forEach(function (id) {
+      const cell = document.getElementById(id);
+      if (!cell || cell.querySelector('a')) return;
+      const caption = document.getElementById(id + '-label');
+      if (caption) caption.remove();
+      cell.remove();
+    });
+
+    const pill = document.getElementById(PILL_ID);
+    if (pill && !pill.hasAttribute('href')) pill.remove();
+  }
+
+  function renderTimes(record, final) {
+    if (!record || !record.main) return false;
 
     const main = formatTime(record.main);
-    if (!main) return;
+    if (!main) return false;
 
     const plus = formatTime(record.plus);
     const all = formatTime(record.all);
@@ -559,77 +738,88 @@
       (plus ? '\nMain + extras: ' + plus : '') +
       (all ? '\nAll DLC: ' + all : '') +
       '\nOpen on HowLongToBeat';
-    let placed = false;
 
     const column = document.querySelector('.glance_ctn_responsive_left');
-    if (column) {
-      placed = true;
-      if (!document.getElementById(ROW_MAIN_ID)) {
-        const rows = [glanceRow(ROW_MAIN_ID, 'Main story:', record, main, hint)];
-        if (plus) rows.push(glanceRow(ROW_PLUS_ID, 'Main + extras:', record, plus, hint));
-        if (all) rows.push(glanceRow(ROW_ALL_ID, 'All DLC:', record, all, hint));
-
-        // Right after "Дата выхода", like the rows Steam puts there itself.
-        let previous = column.querySelector('.release_date');
-        rows.forEach(function (row) {
-          if (previous && previous.parentNode === column) {
-            previous = previous.insertAdjacentElement('afterend', row);
-          } else {
-            column.appendChild(row);
-            previous = row;
-          }
-        });
-      }
-    }
-
     const grid = document.getElementById('appHeaderGridContainer');
-    if (grid) {
-      placed = true;
-      if (!document.getElementById(GRID_MAIN_ID)) {
-        const pairs = [gridPair(GRID_MAIN_ID, 'Main story', record, main, hint)];
-        if (plus) pairs.push(gridPair(GRID_PLUS_ID, 'Main + extras', record, plus, hint));
-        if (all) pairs.push(gridPair(GRID_ALL_ID, 'All DLC', record, all, hint));
 
-        pairs.forEach(function (pair) {
-          pair.forEach(function (node) { grid.appendChild(node); });
-        });
-      }
+    if (column) {
+      placeRowValue(column, ROW_MAIN_ID, 'Main story:', record, main, hint, final);
+      placeRowValue(column, ROW_PLUS_ID, 'Main + extras:', record, plus, hint, final);
+      placeRowValue(column, ROW_ALL_ID, 'All DLC:', record, all, hint, final);
     }
 
-    if (!placed) renderPill(record, main, plus, all, hint);
+    if (grid) {
+      placeGridValue(grid, GRID_MAIN_ID, 'Main story', record, main, hint, final);
+      placeGridValue(grid, GRID_PLUS_ID, 'Main + extras', record, plus, hint, final);
+      placeGridValue(grid, GRID_ALL_ID, 'All DLC', record, all, hint, final);
+    }
+
+    if (!column && !grid) renderPill(record, main, plus, all, hint);
+    return true;
+  }
+
+  // Called the moment the base entry is known: main + extras are final there,
+  // "All DLC" follows when the DLC pass returns.
+  function publish(record) {
+    if (!record || !record.main) return;
+    renderTimes(record, false);
   }
 
   // Pages without the store's right column (age gate and the like): nothing to
   // style, so fall back to a small line next to the download button.
-  function renderPill(record, main, plus, all, hint) {
-    if (document.getElementById(PILL_ID)) return;
-
+  function pillHost() {
     const btn = document.getElementById(BTN_ID);
     // The age-gate fallback is a floating button; there is no room for a pill there.
-    if (btn && btn.classList.contains('steam-rutracker-float')) return;
+    if (btn && btn.classList.contains('steam-rutracker-float')) return null;
+    if (btn && btn.parentNode) return { node: btn, append: false };
 
     const header = document.querySelector('.apphub_OtherSiteInfo');
-    const heading = document.querySelector('#appHubAppName, .apphub_AppName');
+    if (header) return { node: header, append: true };
 
-    const pill = document.createElement('a');
+    const heading = document.querySelector('#appHubAppName, .apphub_AppName');
+    if (heading) return { node: heading, append: false };
+    return null;
+  }
+
+  function ensurePill() {
+    let pill = document.getElementById(PILL_ID);
+    if (pill) return pill;
+
+    const host = pillHost();
+    if (!host) return null;
+
+    pill = document.createElement('a');
     pill.id = PILL_ID;
+    pill.className = 'steam-hltb-pending';
+    pill.innerHTML = CLOCK + '<span>HowLongToBeat…</span>';
+
+    addStyle();
+    if (host.append) host.node.appendChild(pill);
+    else host.node.insertAdjacentElement('afterend', pill);
+    return pill;
+  }
+
+  function renderPill(record, main, plus, all, hint) {
+    const pill = ensurePill();
+    if (!pill) return;
+
+    const text =
+      'Main story ' + main +
+      (plus ? ' · Main + extras ' + plus : '') +
+      (all ? ' · All DLC ' + all : '');
+    if (pill.dataset.text === text) return;
+
+    pill.dataset.text = text;
+    pill.classList.remove('steam-hltb-pending');
     pill.href = HLTB + '/game/' + record.id;
     pill.target = '_blank';
     pill.rel = 'noopener noreferrer';
     pill.title = hint;
     pill.innerHTML = CLOCK;
 
-    const text = document.createElement('span');
-    text.textContent =
-      'Main story ' + main +
-      (plus ? ' · Main + extras ' + plus : '') +
-      (all ? ' · All DLC ' + all : '');
-    pill.appendChild(text);
-
-    addStyle();
-    if (btn && btn.parentNode) btn.insertAdjacentElement('afterend', pill);
-    else if (header) header.appendChild(pill);
-    else if (heading) heading.insertAdjacentElement('afterend', pill);
+    const span = document.createElement('span');
+    span.textContent = text;
+    pill.appendChild(span);
   }
 
   function ensureTimes() {
@@ -638,9 +828,19 @@
     if (typeof GM_xmlhttpRequest !== 'function') return;
     if (!document.querySelector('.glance_ctn, .apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
 
+    renderPending();
+
     getHltb(appid)
-      .then(renderTimes)
-      .catch(function (error) { console.debug('[steam-hltb]', error && (error.message || error)); });
+      .then(function (record) {
+        awaiting = false;
+        // No playtimes at all: drop the placeholders instead of leaving "…" up.
+        if (!record || !renderTimes(record, true)) clearPending();
+      })
+      .catch(function (error) {
+        awaiting = false;
+        clearPending();
+        console.debug('[steam-hltb]', error && (error.message || error));
+      });
   }
 
   // ---------------------------------------------------------------- page glue

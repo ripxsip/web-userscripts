@@ -33,7 +33,17 @@ Top 250 TV, box office и т.д.) и открывает случайный фи�
 ### [steam-to-rutracker.user.js](steam-to-rutracker.user.js)
 
 **Steam → RuTracker** — на странице игры в Steam добавляет рядом с «Community Hub»
-кнопку «Скачать». Не одобряем.
+кнопку «Скачать», а следом — время прохождения с HowLongToBeat: «43 ч сюжет ·
+81 ч с побочками» (в тултипе расшифровка, клик открывает страницу игры на HLTB).
+Не одобряем.
+
+- HLTB публичного API не имеет: поиск идёт через его внутренний токен-gated эндпоинт
+  (`GM_xmlhttpRequest`, потому что нужен `Referer: howlongtobeat.com`). Название
+  берётся английское из `store.steampowered.com/api/appdetails`, затем кандидаты
+  сверяются по `profile_steam` на странице игры HLTB — так не путаются ремейки,
+  переиздания и тёзки (Doom 1993 / Doom 2016).
+- Результат кешируется в `localStorage` на 30 дней, «не найдено» — на 3 дня.
+  DLC, саундтреки и игры вне HLTB бейдж просто не показывают.
 
 Установка: [raw](https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js)
 

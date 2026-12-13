@@ -1,15 +1,16 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.0.2
+// @version      1.1.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
-// @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search for the game title.
+// @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, and shows HowLongToBeat playtimes next to it.
 // @author       ripxsip
 // @match        https://store.steampowered.com/app/*
 // @match        https://store.steampowered.com/agecheck/app/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=rutracker.org
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      howlongtobeat.com
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -18,6 +19,7 @@
   'use strict';
 
   const BTN_ID = 'steam-rutracker-btn';
+  const PILL_ID = 'steam-hltb-times';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
   const LABEL = 'Скачать';
 
@@ -27,6 +29,13 @@
     'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" ' +
     'stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M12 3v12"></path><path d="m7 11 5 5 5-5"></path><path d="M4 20h16"></path>' +
+    '</svg>';
+
+  const CLOCK =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" ' +
+    'fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" ' +
+    'stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3.5 2"></path>' +
     '</svg>';
 
   function cleanName(raw) {
@@ -51,6 +60,11 @@
     );
   }
 
+  function getAppId() {
+    const match = (location.pathname || '').match(/\/app\/(\d+)/);
+    return match ? match[1] : '';
+  }
+
   function addStyle() {
     if (document.getElementById(BTN_ID + '-style')) return;
 
@@ -65,9 +79,405 @@
       '#' + BTN_ID + ' svg{display:inline-block;vertical-align:middle;margin-right:6px;margin-top:-2px;}' +
       '#appHubAppName + #' + BTN_ID + '{margin:10px 0 0;}' +
       '#' + BTN_ID + '.steam-rutracker-float{position:fixed;top:10px;right:10px;margin:0;' +
-      'z-index:2147483647;box-shadow:0 2px 10px rgba(0,0,0,.4);}';
+      'z-index:2147483647;box-shadow:0 2px 10px rgba(0,0,0,.4);}' +
+      '#' + PILL_ID + '{display:inline-block;margin-left:12px;vertical-align:middle;' +
+      'font-size:11px;line-height:1.3;color:#8f98a0;text-decoration:none;white-space:nowrap;}' +
+      '#' + PILL_ID + ':hover{color:#c6d4df;}' +
+      '#' + PILL_ID + ' svg{display:inline-block;vertical-align:-2px;margin-right:4px;}';
     document.head.appendChild(style);
   }
+
+  // ---------------------------------------------------------------- HowLongToBeat
+
+  const HLTB = 'https://howlongtobeat.com';
+  const HLTB_TOKEN_URL = HLTB + '/api/search/site/init';
+  const HLTB_SEARCH_URL = HLTB + '/api/search/site';
+  const CACHE_PREFIX = 'steam-hltb:';
+  const CACHE_MAX_AGE = 30 * 24 * 3600 * 1000; // playtimes barely move, keep them long
+  const CACHE_MISS_AGE = 3 * 24 * 3600 * 1000;
+  const CACHE_RATE_AGE = 3600 * 1000;
+  const SKIP_NAME = /\b(soundtrack|ost|demo|playtest|dedicated server|sdk|beta)\b/i;
+  // Compilations (GOTY, Legendary Edition...) and multiplayer-only titles have
+  // their own entries and are what a Steam page actually is.
+  const GAME_TYPES = { game: true, compil: true, multi: true };
+
+  // HLTB has no public API. The site itself searches through a token-gated
+  // JSON endpoint, which only answers when the request looks like it comes from
+  // howlongtobeat.com: GM_xmlhttpRequest is the only way to send that Referer.
+  function cacheRead(appid) {
+    try {
+      const raw = localStorage.getItem(CACHE_PREFIX + appid);
+      if (!raw) return null;
+      const record = JSON.parse(raw);
+      const maxAge = record.main ? CACHE_MAX_AGE : record.rate ? CACHE_RATE_AGE : CACHE_MISS_AGE;
+      return Date.now() - record.ts < maxAge ? record : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function cacheWrite(appid, record) {
+    record.ts = Date.now();
+    try {
+      localStorage.setItem(CACHE_PREFIX + appid, JSON.stringify(record));
+    } catch (error) {
+      /* private mode or quota: the pill just gets fetched again next time */
+    }
+  }
+
+  function parseJson(text, what) {
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      throw new Error('HLTB ' + what + ': not JSON (endpoint moved or request blocked)');
+    }
+  }
+
+  function request(url, options) {
+    options = options || {};
+    return new Promise(function (resolve, reject) {
+      GM_xmlhttpRequest({
+        method: options.method || 'GET',
+        url: url,
+        headers: options.headers || { Referer: HLTB + '/' },
+        data: options.data,
+        timeout: 15000,
+        onload: resolve,
+        onerror: function () { reject(new Error('HLTB: network error')); },
+        ontimeout: function () { reject(new Error('HLTB: timeout')); },
+      });
+    });
+  }
+
+  // The token embeds the caller's IP and User-Agent hash, so it is only valid
+  // for requests made from this browser.
+  let tokenPromise = null;
+
+  function hltbToken() {
+    if (!tokenPromise) {
+      tokenPromise = request(HLTB_TOKEN_URL)
+        .then(function (response) {
+          if (response.status !== 200) throw new Error('HLTB init: HTTP ' + response.status);
+          const token = parseJson(response.responseText, 'init').token;
+          if (!token) throw new Error('HLTB init: no token');
+          return token;
+        })
+        .catch(function (error) {
+          tokenPromise = null;
+          throw error;
+        });
+    }
+    return tokenPromise;
+  }
+
+  function hltbSearch(name, isRetry) {
+    const body = JSON.stringify({
+      searchType: 'games',
+      searchTerms: name.split(/\s+/).filter(Boolean),
+      searchPage: 1,
+      size: 10,
+    });
+
+    return hltbToken()
+      .then(function (token) {
+        return request(HLTB_SEARCH_URL, {
+          method: 'POST',
+          headers: {
+            Referer: HLTB + '/',
+            'Content-Type': 'application/json',
+            'x-auth-token': token,
+          },
+          data: body,
+        });
+      })
+      .then(function (response) {
+        if (response.status === 403 && !isRetry) {
+          tokenPromise = null; // expired: grab a fresh one and try once more
+          return hltbSearch(name, true);
+        }
+        if (response.status === 429) {
+          const error = new Error('HLTB: rate limited');
+          error.rate = true;
+          throw error;
+        }
+        if (response.status !== 200) throw new Error('HLTB search: HTTP ' + response.status);
+        return parseJson(response.responseText, 'search').data || [];
+      });
+  }
+
+  // The game page is server-rendered and carries the Steam app id, which is the
+  // only reliable way to tell "Doom (1993)" from "Doom (2016)".
+  function hltbGame(id) {
+    return request(HLTB + '/game/' + id).then(function (response) {
+      if (response.status !== 200) return null;
+      const script = response.responseText.match(
+        /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/
+      );
+      if (!script) return null;
+
+      const page = parseJson(script[1], 'game');
+      const props = page && page.props && page.props.pageProps;
+      const games = props && props.game && props.game.data && props.game.data.game;
+      const game = games && games[0];
+      if (!game) return null;
+
+      return {
+        steam: String(game.profile_steam || 0),
+        steamAlt: String(game.profile_steam_alt || 0),
+        name: game.game_name,
+        main: game.comp_main,
+        plus: game.comp_plus,
+      };
+    });
+  }
+
+  // Steam titles are localized on ru pages, HLTB only knows English ones.
+  // appdetails is same-origin, so a plain fetch is enough.
+  async function steamDetails(appid) {
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, 10000);
+    try {
+      const response = await fetch('/api/appdetails?appids=' + appid + '&l=english', {
+        signal: controller.signal,
+      });
+      if (!response.ok) return null;
+      const json = await response.json();
+      const entry = json && json[appid];
+      return entry && entry.success ? entry.data : null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function yearFrom(value) {
+    const match = String(value || '').match(/(19|20)\d{2}/);
+    return match ? parseInt(match[0], 10) : null;
+  }
+
+  const ROMAN = {
+    x: '10', ix: '9', viii: '8', vii: '7', vi: '6',
+    iv: '4', v: '5', iii: '3', ii: '2', i: '1',
+  };
+
+  function normTitle(raw) {
+    return (raw || '')
+      .toLowerCase()
+      .replace(/[™®©℗’'`]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\b(x|ix|viii|vii|vi|iv|v|iii|ii|i)\b/g, function (token) { return ROMAN[token]; })
+      .trim();
+  }
+
+  function similarity(a, b) {
+    const left = a.split(' ').filter(Boolean);
+    const right = b.split(' ').filter(Boolean);
+    if (!left.length || !right.length) return 0;
+
+    const counts = {};
+    left.forEach(function (token) { counts[token] = (counts[token] || 0) + 1; });
+    let shared = 0;
+    right.forEach(function (token) {
+      if (counts[token]) {
+        counts[token] -= 1;
+        shared += 1;
+      }
+    });
+    return (2 * shared) / (left.length + right.length);
+  }
+
+  const EDITION_RE = new RegExp(
+    '\\b(?:remastered|remake|revamped|reforged|special|enhanced|definitive|ultimate|complete|' +
+    'premium|deluxe|gold|legendary|collector[’\']?s|anniversary|director[’\']?s|digital|standard|' +
+    'extended|goty|game of the year|hd)\\b(?:\\s+(?:edition|cut|version))?',
+    'gi'
+  );
+
+  // HLTB search is token-based and drops the base entry when edition words are
+  // present ("... Wild Hunt — Remastered" returns only the remastered page).
+  function nameVariants(raw) {
+    const variants = [];
+    function add(value) {
+      const name = cleanName(value);
+      if (name && variants.indexOf(name) === -1) variants.push(name);
+    }
+
+    add(raw);
+    add(
+      raw
+        .replace(/\s*[([][^)\]]*[)\]]/g, ' ')
+        .replace(EDITION_RE, ' ')
+        .replace(/\s*[-–—:]\s*$/, '')
+    );
+    if (variants[1]) add(variants[1].split(/\s+[-–—]\s+|:\s*/)[0]);
+
+    return variants.slice(0, 3);
+  }
+
+  function gatherCandidates(name) {
+    const variants = nameVariants(name);
+    const found = [];
+    const seen = {};
+    const target = normTitle(name);
+
+    function step(index) {
+      if (index >= variants.length) return Promise.resolve(found);
+
+      return hltbSearch(variants[index]).then(function (results) {
+        results.forEach(function (game) {
+          if (!game || !GAME_TYPES[game.game_type] || seen[game.game_id]) return;
+          const platforms = String(game.profile_platform || '');
+          if (platforms && !/(^|,\s*)PC(,|$)/.test(platforms)) return;
+          seen[game.game_id] = true;
+          found.push(game);
+        });
+
+        const exact = found.some(function (game) { return normTitle(game.game_name) === target; });
+        return exact || found.length >= 10 ? found : step(index + 1);
+      });
+    }
+
+    return step(0);
+  }
+
+  function rankCandidates(pool, name, year) {
+    const target = normTitle(name);
+
+    return pool
+      .map(function (game) {
+        const title = normTitle(game.game_name);
+        return {
+          game: game,
+          exact: title === target,
+          similarity: similarity(title, target),
+          yearDiff: year && game.release_world ? Math.abs(yearFrom(game.release_world) - year) : null,
+        };
+      })
+      .sort(function (a, b) {
+        if (a.exact !== b.exact) return a.exact ? -1 : 1;
+        const left = a.yearDiff === null ? 99 : a.yearDiff;
+        const right = b.yearDiff === null ? 99 : b.yearDiff;
+        return left === right ? b.similarity - a.similarity : left - right;
+      });
+  }
+
+  function makeRecord(game, page, appid) {
+    const record = {
+      id: game.game_id,
+      name: (page && page.name) || game.game_name,
+      main: (page && page.main) || game.comp_main,
+      plus: (page && page.plus) || game.comp_plus,
+    };
+    cacheWrite(appid, record);
+    return record;
+  }
+
+  async function resolveHltb(appid) {
+    const details = await steamDetails(appid).catch(function () { return null; });
+    if (details && details.type && details.type !== 'game') return null;
+
+    const name = cleanName(details && details.name) || getGameName();
+    if (!name || SKIP_NAME.test(name)) return null;
+
+    const year = yearFrom(details && details.release_date && details.release_date.date);
+    const pool = await gatherCandidates(name);
+    if (!pool.length) return null;
+
+    const ranked = rankCandidates(pool, name, year);
+    let linkedElsewhere = false;
+
+    for (const candidate of ranked.slice(0, 3)) {
+      const page = await hltbGame(candidate.game.game_id).catch(function () { return null; });
+      if (!page) continue;
+      if (page.steam === appid || page.steamAlt === appid) return makeRecord(candidate.game, page, appid);
+      if (page.steam !== '0' || page.steamAlt !== '0') linkedElsewhere = true;
+    }
+
+    // Candidates that know their Steam app id but point at another one are a
+    // different release: a title match there would show the wrong playtime.
+    if (linkedElsewhere) return null;
+
+    // Pages without a Steam link can only be trusted when the title matches exactly.
+    const best = ranked[0];
+    const confident = best && best.exact && (best.yearDiff === null || best.yearDiff <= 1);
+    return confident ? makeRecord(best.game, null, appid) : null;
+  }
+
+  let lookup = null;
+
+  function getHltb(appid) {
+    const cached = cacheRead(appid);
+    if (cached) return Promise.resolve(cached.main ? cached : null);
+
+    if (!lookup) {
+      lookup = resolveHltb(appid)
+        .then(function (record) {
+          if (!record) cacheWrite(appid, { missing: true });
+          return record;
+        })
+        .catch(function (error) {
+          if (error && error.rate) cacheWrite(appid, { rate: true });
+          else console.debug('[steam-hltb]', error && (error.message || error));
+          return null;
+        });
+    }
+    return lookup;
+  }
+
+  function formatTime(seconds) {
+    if (!seconds || seconds < 60) return '';
+    const hours = Math.round(seconds / 3600);
+    return hours >= 1 ? hours + ' ч' : Math.round(seconds / 60) + ' мин';
+  }
+
+  function renderTimes(record) {
+    if (!record || !record.main || document.getElementById(PILL_ID)) return;
+
+    const btn = document.getElementById(BTN_ID);
+    // Age-gate fallback is a floating button; there is no room for a pill there.
+    if (btn && btn.classList.contains('steam-rutracker-float')) return;
+
+    const main = formatTime(record.main);
+    if (!main) return;
+
+    const header = document.querySelector('.apphub_OtherSiteInfo');
+    const heading = document.querySelector('#appHubAppName, .apphub_AppName');
+    const plus = formatTime(record.plus);
+
+    const pill = document.createElement('a');
+    pill.id = PILL_ID;
+    pill.href = HLTB + '/game/' + record.id;
+    pill.target = '_blank';
+    pill.rel = 'noopener noreferrer';
+    pill.title =
+      'HowLongToBeat — «' + (record.name || '') + '»\n' +
+      'Сюжет: ' + main +
+      (plus ? '\nСюжет + побочные задания: ' + plus : '') +
+      '\nОткрыть на HowLongToBeat';
+    pill.innerHTML = CLOCK;
+
+    const text = document.createElement('span');
+    text.textContent = main + ' сюжет' + (plus ? ' · ' + plus + ' с побочками' : '');
+    pill.appendChild(text);
+
+    addStyle();
+    if (btn && btn.parentNode) btn.insertAdjacentElement('afterend', pill);
+    else if (header) header.appendChild(pill);
+    else if (heading) heading.insertAdjacentElement('afterend', pill);
+  }
+
+  function ensureTimes() {
+    if (document.getElementById(PILL_ID)) return;
+    const appid = getAppId();
+    if (!appid) return;
+    if (typeof GM_xmlhttpRequest !== 'function') return;
+    if (!document.querySelector('.apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
+
+    getHltb(appid)
+      .then(renderTimes)
+      .catch(function (error) { console.debug('[steam-hltb]', error && (error.message || error)); });
+  }
+
+  // ---------------------------------------------------------------- page glue
 
   function ensureButton() {
     if (document.getElementById(BTN_ID)) return;
@@ -100,19 +510,21 @@
   }
 
   ensureButton();
+  ensureTimes();
 
   // Steam renders parts of the header after load and on resize (responsive layout),
-  // so put the button back if it disappears.
+  // so put the widgets back if they disappear.
   let scheduled = false;
   new MutationObserver(function () {
     if (scheduled) return;
     scheduled = true;
     requestAnimationFrame(function () {
       scheduled = false;
-      if (document.getElementById(BTN_ID)) return;
-      if (document.querySelector('.apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) {
-        ensureButton();
-      }
+      // Wait for Steam's layout: without it ensureButton() would insert the
+      // floating fallback on every page.
+      if (!document.querySelector('.apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
+      ensureButton();
+      ensureTimes();
     });
   }).observe(document.body, { childList: true, subtree: true });
 })();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.2.1
+// @version      1.3.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -22,8 +22,10 @@
   const PILL_ID = 'steam-hltb-times';
   const ROW_MAIN_ID = 'steam-hltb-row-main';
   const ROW_PLUS_ID = 'steam-hltb-row-plus';
+  const ROW_ALL_ID = 'steam-hltb-row-all';
   const GRID_MAIN_ID = 'steam-hltb-grid-main';
   const GRID_PLUS_ID = 'steam-hltb-grid-plus';
+  const GRID_ALL_ID = 'steam-hltb-grid-all';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
   const LABEL = 'Скачать';
 
@@ -96,14 +98,14 @@
   const HLTB = 'https://howlongtobeat.com';
   const HLTB_TOKEN_URL = HLTB + '/api/search/site/init';
   const HLTB_SEARCH_URL = HLTB + '/api/search/site';
-  const CACHE_PREFIX = 'steam-hltb:';
+  const CACHE_PREFIX = 'steam-hltb2:';
   const CACHE_MAX_AGE = 30 * 24 * 3600 * 1000; // playtimes barely move, keep them long
   const CACHE_MISS_AGE = 3 * 24 * 3600 * 1000;
   const CACHE_RATE_AGE = 3600 * 1000;
   const SKIP_NAME = /\b(soundtrack|ost|demo|playtest|dedicated server|sdk|beta)\b/i;
-  // Compilations (GOTY, Legendary Edition...) and multiplayer-only titles have
-  // their own entries and are what a Steam page actually is.
-  const GAME_TYPES = { game: true, compil: true, multi: true };
+  // Compilations (GOTY, Legendary Edition...), multiplayer-only titles and DLC
+  // entries (for a Steam DLC page) are what a store page can actually be.
+  const GAME_TYPES = { game: true, compil: true, multi: true, dlc: true };
 
   // HLTB has no public API. The site itself searches through a token-gated
   // JSON endpoint, which only answers when the request looks like it comes from
@@ -228,6 +230,7 @@
       return {
         steam: String(game.profile_steam || 0),
         steamAlt: String(game.profile_steam_alt || 0),
+        parent: String(game.game_parent || 0),
         name: game.game_name,
         main: game.comp_main,
         plus: game.comp_plus,
@@ -375,9 +378,55 @@
     return record;
   }
 
+  // HLTB has no "with all DLC" metric, but every story DLC gets its own entry, so
+  // the total is the base game plus each DLC that Steams lists for this app.
+  function titlePrefixes(name) {
+    const stripped = cleanName(
+      name
+        .replace(/\s*[([][^)\]]*[)\]]/g, ' ')
+        .replace(EDITION_RE, ' ')
+        .replace(/\s*[-–—:]\s*$/, '')
+    );
+    return [normTitle(name) + ' ', normTitle(stripped) + ' '].filter(function (value, index, all) {
+      return value.trim().length > 1 && all.indexOf(value) === index;
+    });
+  }
+
+  function dlcTotal(pool, base, details) {
+    const prefixes = titlePrefixes(base.name);
+    const steamIds = ((details && details.dlc) || []).map(String);
+    const candidates = pool
+      .filter(function (entry) {
+        const title = normTitle(entry.game_name);
+        return (
+          entry.game_type === 'dlc' &&
+          entry.comp_main > 0 &&
+          prefixes.some(function (prefix) { return title.indexOf(prefix) === 0; })
+        );
+      })
+      .slice(0, 6);
+
+    return candidates.reduce(function (chain, candidate) {
+      return chain.then(function (total) {
+        return hltbGame(candidate.game_id)
+          .catch(function () { return null; })
+          .then(function (page) {
+            if (!page) return total;
+            // Either HLTB says this DLC belongs to our game, or Steam lists it here.
+            const mine =
+              page.parent === String(base.id) ||
+              (page.steam !== '0' && steamIds.indexOf(page.steam) !== -1);
+            return mine ? total + (page.main || candidate.comp_main) : total;
+          });
+      });
+    }, Promise.resolve(0));
+  }
+
   async function resolveHltb(appid) {
     const details = await steamDetails(appid).catch(function () { return null; });
-    if (details && details.type && details.type !== 'game') return null;
+    const kind = details && details.type;
+    if (kind && kind !== 'game' && kind !== 'dlc') return null;
+    const wantsDlc = kind === 'dlc';
 
     const name = cleanName(details && details.name) || getGameName();
     if (!name || SKIP_NAME.test(name)) return null;
@@ -386,13 +435,29 @@
     const pool = await gatherCandidates(name);
     if (!pool.length) return null;
 
-    const ranked = rankCandidates(pool, name, year);
+    const ranked = rankCandidates(pool, name, year).filter(function (candidate) {
+      return wantsDlc ? candidate.game.game_type === 'dlc' : candidate.game.game_type !== 'dlc';
+    });
+    if (!ranked.length) return null;
+
+    async function finish(game, page) {
+      const record = makeRecord(game, page, appid);
+      if (!wantsDlc && record.main) {
+        const extra = await dlcTotal(pool, record, details);
+        if (extra > 0) {
+          record.all = record.main + extra;
+          cacheWrite(appid, record);
+        }
+      }
+      return record;
+    }
+
     let linkedElsewhere = false;
 
     for (const candidate of ranked.slice(0, 3)) {
       const page = await hltbGame(candidate.game.game_id).catch(function () { return null; });
       if (!page) continue;
-      if (page.steam === appid || page.steamAlt === appid) return makeRecord(candidate.game, page, appid);
+      if (page.steam === appid || page.steamAlt === appid) return finish(candidate.game, page);
       if (page.steam !== '0' || page.steamAlt !== '0') linkedElsewhere = true;
     }
 
@@ -403,7 +468,7 @@
     // Pages without a Steam link can only be trusted when the title matches exactly.
     const best = ranked[0];
     const confident = best && best.exact && (best.yearDiff === null || best.yearDiff <= 1);
-    return confident ? makeRecord(best.game, null, appid) : null;
+    return confident ? finish(best.game, null) : null;
   }
 
   let lookup = null;
@@ -487,10 +552,12 @@
     if (!main) return;
 
     const plus = formatTime(record.plus);
+    const all = formatTime(record.all);
     const hint =
       'HowLongToBeat — “' + (record.name || '') + '”\n' +
       'Main story: ' + main +
       (plus ? '\nMain + extras: ' + plus : '') +
+      (all ? '\nMain + all DLC: ' + all : '') +
       '\nOpen on HowLongToBeat';
     let placed = false;
 
@@ -500,6 +567,7 @@
       if (!document.getElementById(ROW_MAIN_ID)) {
         const rows = [glanceRow(ROW_MAIN_ID, 'Main story:', record, main, hint)];
         if (plus) rows.push(glanceRow(ROW_PLUS_ID, 'Main + extras:', record, plus, hint));
+        if (all) rows.push(glanceRow(ROW_ALL_ID, 'Main + all DLC:', record, all, hint));
 
         // Right after "Дата выхода", like the rows Steam puts there itself.
         let previous = column.querySelector('.release_date');
@@ -518,23 +586,22 @@
     if (grid) {
       placed = true;
       if (!document.getElementById(GRID_MAIN_ID)) {
-        gridPair(GRID_MAIN_ID, 'Main story', record, main, hint).forEach(function (node) {
-          grid.appendChild(node);
+        const pairs = [gridPair(GRID_MAIN_ID, 'Main story', record, main, hint)];
+        if (plus) pairs.push(gridPair(GRID_PLUS_ID, 'Main + extras', record, plus, hint));
+        if (all) pairs.push(gridPair(GRID_ALL_ID, 'Main + all DLC', record, all, hint));
+
+        pairs.forEach(function (pair) {
+          pair.forEach(function (node) { grid.appendChild(node); });
         });
-        if (plus) {
-          gridPair(GRID_PLUS_ID, 'Main + extras', record, plus, hint).forEach(function (node) {
-            grid.appendChild(node);
-          });
-        }
       }
     }
 
-    if (!placed) renderPill(record, main, plus, hint);
+    if (!placed) renderPill(record, main, plus, all, hint);
   }
 
   // Pages without the store's right column (age gate and the like): nothing to
   // style, so fall back to a small line next to the download button.
-  function renderPill(record, main, plus, hint) {
+  function renderPill(record, main, plus, all, hint) {
     if (document.getElementById(PILL_ID)) return;
 
     const btn = document.getElementById(BTN_ID);
@@ -553,7 +620,10 @@
     pill.innerHTML = CLOCK;
 
     const text = document.createElement('span');
-    text.textContent = 'Main story ' + main + (plus ? ' · Main + extras ' + plus : '');
+    text.textContent =
+      'Main story ' + main +
+      (plus ? ' · Main + extras ' + plus : '') +
+      (all ? ' · + all DLC ' + all : '');
     pill.appendChild(text);
 
     addStyle();

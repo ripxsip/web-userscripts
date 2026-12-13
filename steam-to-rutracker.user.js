@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.2.0
+// @version      1.2.1
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
-// @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, and shows HowLongToBeat playtimes next to it.
+// @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
 // @author       ripxsip
 // @match        https://store.steampowered.com/app/*
 // @match        https://store.steampowered.com/agecheck/app/*
@@ -430,7 +430,9 @@
   function formatTime(seconds) {
     if (!seconds || seconds < 60) return '';
     const hours = Math.round(seconds / 3600);
-    return hours >= 1 ? hours + ' ч' : Math.round(seconds / 60) + ' мин';
+    if (hours >= 1) return hours + (hours === 1 ? ' hour' : ' hours');
+    const minutes = Math.round(seconds / 60);
+    return minutes + (minutes === 1 ? ' minute' : ' minutes');
   }
 
   function hltbLink(record, value, title) {
@@ -486,18 +488,18 @@
 
     const plus = formatTime(record.plus);
     const hint =
-      'HowLongToBeat — «' + (record.name || '') + '»\n' +
-      'Сюжет: ' + main +
-      (plus ? '\nСюжет + побочные задания: ' + plus : '') +
-      '\nОткрыть на HowLongToBeat';
+      'HowLongToBeat — “' + (record.name || '') + '”\n' +
+      'Main story: ' + main +
+      (plus ? '\nMain + extras: ' + plus : '') +
+      '\nOpen on HowLongToBeat';
     let placed = false;
 
     const column = document.querySelector('.glance_ctn_responsive_left');
     if (column) {
       placed = true;
       if (!document.getElementById(ROW_MAIN_ID)) {
-        const rows = [glanceRow(ROW_MAIN_ID, 'Прохождение:', record, main, hint)];
-        if (plus) rows.push(glanceRow(ROW_PLUS_ID, 'С побочными:', record, plus, hint));
+        const rows = [glanceRow(ROW_MAIN_ID, 'Main story:', record, main, hint)];
+        if (plus) rows.push(glanceRow(ROW_PLUS_ID, 'Main + extras:', record, plus, hint));
 
         // Right after "Дата выхода", like the rows Steam puts there itself.
         let previous = column.querySelector('.release_date');
@@ -516,11 +518,11 @@
     if (grid) {
       placed = true;
       if (!document.getElementById(GRID_MAIN_ID)) {
-        gridPair(GRID_MAIN_ID, 'Прохождение', record, main, hint).forEach(function (node) {
+        gridPair(GRID_MAIN_ID, 'Main story', record, main, hint).forEach(function (node) {
           grid.appendChild(node);
         });
         if (plus) {
-          gridPair(GRID_PLUS_ID, 'С побочными', record, plus, hint).forEach(function (node) {
+          gridPair(GRID_PLUS_ID, 'Main + extras', record, plus, hint).forEach(function (node) {
             grid.appendChild(node);
           });
         }
@@ -551,7 +553,7 @@
     pill.innerHTML = CLOCK;
 
     const text = document.createElement('span');
-    text.textContent = main + ' сюжет' + (plus ? ' · ' + plus + ' с побочками' : '');
+    text.textContent = 'Main story ' + main + (plus ? ' · Main + extras ' + plus : '');
     pill.appendChild(text);
 
     addStyle();

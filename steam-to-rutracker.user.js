@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.4.0
+// @version      1.5.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -103,9 +103,6 @@
   const HLTB_TOKEN_URL = HLTB + '/api/search/site/init';
   const HLTB_SEARCH_URL = HLTB + '/api/search/site';
   const CACHE_PREFIX = 'steam-hltb5:';
-  const CACHE_MAX_AGE = 30 * 24 * 3600 * 1000; // playtimes barely move, keep them long
-  const CACHE_MISS_AGE = 3 * 24 * 3600 * 1000;
-  const CACHE_RATE_AGE = 3600 * 1000;
   const SKIP_NAME = /\b(soundtrack|ost|demo|playtest|dedicated server|sdk|beta)\b/i;
   // Compilations (GOTY, Legendary Edition...), multiplayer-only titles and DLC
   // entries (for a Steam DLC page) are what a store page can actually be.
@@ -114,13 +111,14 @@
   // HLTB has no public API. The site itself searches through a token-gated
   // JSON endpoint, which only answers when the request looks like it comes from
   // howlongtobeat.com: GM_xmlhttpRequest is the only way to send that Referer.
+
+  // Only successful lookups are stored: a record is "the last numbers we knew",
+  // and every visit re-checks HLTB anyway, so it never needs an age gate.
   function cacheRead(appid) {
     try {
       const raw = localStorage.getItem(CACHE_PREFIX + appid);
-      if (!raw) return null;
-      const record = JSON.parse(raw);
-      const maxAge = record.main ? CACHE_MAX_AGE : record.rate ? CACHE_RATE_AGE : CACHE_MISS_AGE;
-      return Date.now() - record.ts < maxAge ? record : null;
+      const record = raw && JSON.parse(raw);
+      return record && record.main ? record : null;
     } catch (error) {
       return null;
     }
@@ -449,20 +447,21 @@
     // the slower DLC lookups.
     async function finish(game, page) {
       const record = makeRecord(game, page, appid);
-      publish(record);
+      publish(record, false);
 
       if (!wantsDlc && record.main) {
         try {
           const extra = await dlcTotal(pool, record, details);
-          if (extra > 0) record.all = extra;
+          // 0 means "checked, there is none"; a missing key means "not known yet",
+          // which keeps the row from flickering while the DLC pass is running.
+          record.all = extra > 0 ? extra : 0;
         } catch (error) {
-          /* keep the two rows already shown; "All DLC" just stays missing */
+          /* unknown: leave "All DLC" alone rather than claiming there is none */
         }
       }
 
-      record.dlcDone = true;
       cacheWrite(appid, record);
-      if (record.all) publish(record);
+      publish(record, true);
       return record;
     }
 
@@ -487,35 +486,22 @@
 
   let lookup = null;
 
+  // Stale-while-revalidate: the numbers kept from the last visit are painted
+  // straight away and a full lookup always runs behind them. renderTimes() only
+  // patches values that changed, so a match that is still valid does not flicker,
+  // and a failed or empty re-check leaves the shown numbers alone instead of
+  // blanking the column.
   function getHltb(appid) {
-    const cached = cacheRead(appid);
-    if (cached) {
-      if (!cached.main) return Promise.resolve(null);
-
-      // A record saved before the DLC pass finished (tab closed mid-lookup) still
-      // shows its two rows; the total is completed by a background pass.
-      if (!cached.dlcDone && !lookup) {
-        lookup = resolveHltb(appid).catch(function (error) {
-          console.debug('[steam-hltb]', error && (error.message || error));
-          return null;
-        });
-      }
-      return Promise.resolve(cached);
-    }
+    const known = cacheRead(appid);
 
     if (!lookup) {
-      lookup = resolveHltb(appid)
-        .then(function (record) {
-          if (!record) cacheWrite(appid, { missing: true });
-          return record;
-        })
-        .catch(function (error) {
-          if (error && error.rate) cacheWrite(appid, { rate: true });
-          else console.debug('[steam-hltb]', error && (error.message || error));
-          return null;
-        });
+      lookup = resolveHltb(appid).catch(function (error) {
+        console.debug('[steam-hltb]', error && (error.message || error));
+        return null;
+      });
     }
-    return lookup;
+
+    return known ? Promise.resolve(known) : lookup;
   }
 
   function formatTime(seconds) {
@@ -618,8 +604,9 @@
     if (row && row.parentNode !== column) row = null;
 
     if (!value) {
-      // The placeholder has done its job once we know there is no such metric.
-      if (row && final && !row.querySelector('a')) row.remove();
+      // On the final pass the rows mirror HLTB, not the cache: a value that the
+      // re-check no longer reports has to go, not just an empty placeholder.
+      if (row && final) row.remove();
       return;
     }
 
@@ -655,7 +642,7 @@
     if (!cell) return;
 
     if (!value) {
-      if (final && !cell.querySelector('a')) {
+      if (final) {
         const caption = document.getElementById(id + '-label');
         if (caption) caption.remove();
         cell.remove();
@@ -732,6 +719,9 @@
 
     const plus = formatTime(record.plus);
     const all = formatTime(record.all);
+    // A record saved before the DLC pass finished has no `all` key at all; do not
+    // read that as "this game has no DLC" and drop a row we already show.
+    const settled = final && record.all !== undefined;
     const hint =
       'HowLongToBeat — “' + (record.name || '') + '”\n' +
       'Main story: ' + main +
@@ -745,24 +735,25 @@
     if (column) {
       placeRowValue(column, ROW_MAIN_ID, 'Main story:', record, main, hint, final);
       placeRowValue(column, ROW_PLUS_ID, 'Main + extras:', record, plus, hint, final);
-      placeRowValue(column, ROW_ALL_ID, 'All DLC:', record, all, hint, final);
+      placeRowValue(column, ROW_ALL_ID, 'All DLC:', record, all, hint, settled);
     }
 
     if (grid) {
       placeGridValue(grid, GRID_MAIN_ID, 'Main story', record, main, hint, final);
       placeGridValue(grid, GRID_PLUS_ID, 'Main + extras', record, plus, hint, final);
-      placeGridValue(grid, GRID_ALL_ID, 'All DLC', record, all, hint, final);
+      placeGridValue(grid, GRID_ALL_ID, 'All DLC', record, all, hint, settled);
     }
 
     if (!column && !grid) renderPill(record, main, plus, all, hint);
     return true;
   }
 
-  // Called the moment the base entry is known: main + extras are final there,
-  // "All DLC" follows when the DLC pass returns.
-  function publish(record) {
+  // Handed to the page twice per lookup: main + extras as soon as the entry is
+  // found, and everything again once the DLC pass is done (final = the value is
+  // settled, so rows for missing metrics can be dropped).
+  function publish(record, final) {
     if (!record || !record.main) return;
-    renderTimes(record, false);
+    renderTimes(record, final === true);
   }
 
   // Pages without the store's right column (age gate and the like): nothing to

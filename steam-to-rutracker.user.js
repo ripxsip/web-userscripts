@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.5.0
+// @version      1.6.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -22,9 +22,11 @@
   const PILL_ID = 'steam-hltb-times';
   const ROW_MAIN_ID = 'steam-hltb-row-main';
   const ROW_PLUS_ID = 'steam-hltb-row-plus';
+  const ROW_FULL_ID = 'steam-hltb-row-full';
   const ROW_ALL_ID = 'steam-hltb-row-all';
   const GRID_MAIN_ID = 'steam-hltb-grid-main';
   const GRID_PLUS_ID = 'steam-hltb-grid-plus';
+  const GRID_FULL_ID = 'steam-hltb-grid-full';
   const GRID_ALL_ID = 'steam-hltb-grid-all';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
   const LABEL = 'Скачать';
@@ -236,6 +238,7 @@
         name: game.game_name,
         main: game.comp_main,
         plus: game.comp_plus,
+        full: game.comp_100,
       };
     });
   }
@@ -375,6 +378,7 @@
       name: (page && page.name) || game.game_name,
       main: (page && page.main) || game.comp_main,
       plus: (page && page.plus) || game.comp_plus,
+      full: (page && page.full) || game.comp_100,
     };
     cacheWrite(appid, record);
     return record;
@@ -517,7 +521,8 @@
   const PENDING = '…';
   // Rows and grid cells are addressed by id, so the order they are created in
   // never matters: each one is placed relative to the ones that already exist.
-  const ROW_ORDER = [ROW_MAIN_ID, ROW_PLUS_ID, ROW_ALL_ID];
+  const ROW_ORDER = [ROW_MAIN_ID, ROW_PLUS_ID, ROW_FULL_ID, ROW_ALL_ID];
+  const GRID_ORDER = [GRID_MAIN_ID, GRID_PLUS_ID, GRID_FULL_ID, GRID_ALL_ID];
 
   // True until the lookup produces a final answer: skeletons are only allowed
   // before that point, otherwise a row removed for having no data comes back.
@@ -662,6 +667,7 @@
       [
         [ROW_MAIN_ID, 'Main story:'],
         [ROW_PLUS_ID, 'Main + extras:'],
+        [ROW_FULL_ID, 'Completionist:'],
       ].forEach(function (entry) {
         let row = document.getElementById(entry[0]);
         if (row && row.parentNode !== column) row = null;
@@ -678,6 +684,7 @@
       [
         [GRID_MAIN_ID, 'Main story'],
         [GRID_PLUS_ID, 'Main + extras'],
+        [GRID_FULL_ID, 'Completionist'],
       ].forEach(function (entry) {
         let cell = document.getElementById(entry[0]);
         if (!cell) {
@@ -699,7 +706,7 @@
       if (row && !row.querySelector('a')) row.remove();
     });
 
-    [GRID_MAIN_ID, GRID_PLUS_ID, GRID_ALL_ID].forEach(function (id) {
+    GRID_ORDER.forEach(function (id) {
       const cell = document.getElementById(id);
       if (!cell || cell.querySelector('a')) return;
       const caption = document.getElementById(id + '-label');
@@ -718,6 +725,7 @@
     if (!main) return false;
 
     const plus = formatTime(record.plus);
+    const full = formatTime(record.full);
     const all = formatTime(record.all);
     // A record saved before the DLC pass finished has no `all` key at all; do not
     // read that as "this game has no DLC" and drop a row we already show.
@@ -726,6 +734,7 @@
       'HowLongToBeat — “' + (record.name || '') + '”\n' +
       'Main story: ' + main +
       (plus ? '\nMain + extras: ' + plus : '') +
+      (full ? '\nCompletionist: ' + full : '') +
       (all ? '\nAll DLC: ' + all : '') +
       '\nOpen on HowLongToBeat';
 
@@ -735,16 +744,18 @@
     if (column) {
       placeRowValue(column, ROW_MAIN_ID, 'Main story:', record, main, hint, final);
       placeRowValue(column, ROW_PLUS_ID, 'Main + extras:', record, plus, hint, final);
+      placeRowValue(column, ROW_FULL_ID, 'Completionist:', record, full, hint, final);
       placeRowValue(column, ROW_ALL_ID, 'All DLC:', record, all, hint, settled);
     }
 
     if (grid) {
       placeGridValue(grid, GRID_MAIN_ID, 'Main story', record, main, hint, final);
       placeGridValue(grid, GRID_PLUS_ID, 'Main + extras', record, plus, hint, final);
+      placeGridValue(grid, GRID_FULL_ID, 'Completionist', record, full, hint, final);
       placeGridValue(grid, GRID_ALL_ID, 'All DLC', record, all, hint, settled);
     }
 
-    if (!column && !grid) renderPill(record, main, plus, all, hint);
+    if (!column && !grid) renderPill(record, main, plus, full, all, hint);
     return true;
   }
 
@@ -790,13 +801,14 @@
     return pill;
   }
 
-  function renderPill(record, main, plus, all, hint) {
+  function renderPill(record, main, plus, full, all, hint) {
     const pill = ensurePill();
     if (!pill) return;
 
     const text =
       'Main story ' + main +
       (plus ? ' · Main + extras ' + plus : '') +
+      (full ? ' · Completionist ' + full : '') +
       (all ? ' · All DLC ' + all : '');
     if (pill.dataset.text === text) return;
 

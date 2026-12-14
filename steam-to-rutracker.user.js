@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.6.0
+// @version      1.7.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -29,6 +29,12 @@
   const GRID_FULL_ID = 'steam-hltb-grid-full';
   const GRID_ALL_ID = 'steam-hltb-grid-all';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
+  // RuTracker section ids (f[]): 5 — Игры для Windows, 635 — Горячие Новинки,
+  // 899 — Игры для Linux, 960 — Игры для Apple Macintosh. f[]=-1 means every
+  // section. Video/mods/console sections are deliberately left out.
+  const SEARCH_FORUMS = [5, 635, 899, 960];
+  // o=10 sorts by seeders, s=2 is descending (that is RuTracker's own encoding).
+  const SEARCH_ORDER = 'o=10&s=2';
   const LABEL = 'Скачать';
 
   // Download arrow, drawn in currentColor so it fits Steam's blue button.
@@ -71,6 +77,17 @@
   function getAppId() {
     const match = (location.pathname || '').match(/\/app\/(\d+)/);
     return match ? match[1] : '';
+  }
+
+  // Games only, most seeded first: the tracker search otherwise mixes in movies,
+  // soundtracks and books with the same title.
+  function searchUrl(name) {
+    return (
+      SEARCH_URL +
+      encodeURIComponent(name) +
+      SEARCH_FORUMS.map(function (id) { return '&f[]=' + id; }).join('') +
+      '&' + SEARCH_ORDER
+    );
   }
 
   function addStyle() {
@@ -857,7 +874,7 @@
     const btn = document.createElement('a');
     btn.id = BTN_ID;
     btn.className = 'btnv6_blue_hoverfade btn_medium';
-    btn.href = SEARCH_URL + encodeURIComponent(name);
+    btn.href = searchUrl(name);
     btn.target = '_blank';
     btn.rel = 'noopener noreferrer';
     btn.title = 'Найти «' + name + '» на RuTracker';

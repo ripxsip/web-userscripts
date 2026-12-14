@@ -33,7 +33,9 @@ Top 250 TV, box office и т.д.) и открывает случайный фи�
 ### [steam-to-rutracker.user.js](steam-to-rutracker.user.js)
 
 **Steam → RuTracker** — на странице игры в Steam добавляет рядом с «Community Hub»
-кнопку «Скачать», а в правой колонке — время прохождения с HowLongToBeat нативными
+кнопку «Скачать», которая открывает поиск на RuTracker сразу в игровых разделах
+(Игры для Windows + Горячие Новинки + Linux + Mac), отсортированный по сидам
+по убыванию. В правой колонке — время прохождения с HowLongToBeat нативными
 строками в стиле Steam, сразу под `RELEASE DATE`: `MAIN STORY`, `MAIN + EXTRAS`,
 `COMPLETIONIST` и, если у игры есть DLC с собственными оценками HLTB, `ALL DLC`.
 Значения — ссылки на страницу игры на HLTB, в тултипе расшифровка. Не одобряем.

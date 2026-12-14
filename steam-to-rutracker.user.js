@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.7.0
+// @version      1.7.1
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
@@ -29,10 +29,17 @@
   const GRID_FULL_ID = 'steam-hltb-grid-full';
   const GRID_ALL_ID = 'steam-hltb-grid-all';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
-  // RuTracker section ids (f[]): 5 — Игры для Windows, 635 — Горячие Новинки,
-  // 899 — Игры для Linux, 960 — Игры для Apple Macintosh. f[]=-1 means every
-  // section. Video/mods/console sections are deliberately left out.
-  const SEARCH_FORUMS = [5, 635, 899, 960];
+  // RuTracker's f[] matches one forum and does NOT pull in its subforums, so the
+  // whole "Игры" tree has to be spelled out. Windows: f=5 itself plus every genre
+  // subforum, old games, anthologies and the archive. Then native/Wine games for
+  // Linux and Mac. Consoles, mobile, mods, soundtracks and gameplay-video sections
+  // are deliberately left out. Ids are from rutracker.org/forum/index.php?map.
+  const SEARCH_FORUMS = [
+    5, 635, 127, 2203, 647, 646, 50, 53, 1008, 900, 128, 2204, 278, 52, 54, 51,
+    2226, 2118, 1310, 2410, 2205, 2225, 2206, 1007, 2228, 68,
+    960, 537, 637,
+    899, 1992, 2059,
+  ];
   // o=10 sorts by seeders, s=2 is descending (that is RuTracker's own encoding).
   const SEARCH_ORDER = 'o=10&s=2';
   const LABEL = 'Скачать';
@@ -66,8 +73,14 @@
     if (fromDom) return fromDom;
 
     // Age-gated pages may hide the store layout; the tab title still has it.
+    // A title shaped like "<game> on Steam" / "Steam :: <game>" is the only one
+    // worth parsing: anything else means Steam served an error page, and a button
+    // searching for "Site Error" is worse than no button.
+    const title = document.title || '';
+    if (!/\s+on\s+Steam\s*$/i.test(title) && !/^Steam\s*::\s*/i.test(title)) return '';
+
     return cleanName(
-      (document.title || '')
+      title
         .replace(/^Save\s+\d+%\s+on\s+/i, '')
         .replace(/\s+on\s+Steam\s*$/i, '')
         .replace(/^Steam\s*::\s*/i, '')

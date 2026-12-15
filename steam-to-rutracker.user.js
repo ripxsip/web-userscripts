@@ -1,16 +1,17 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.7.1
+// @version      1.8.0
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
-// @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes in the store's right column.
+// @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes and Metacritic scores in the store's right column.
 // @author       ripxsip
 // @match        https://store.steampowered.com/app/*
 // @match        https://store.steampowered.com/agecheck/app/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=rutracker.org
 // @grant        GM_xmlhttpRequest
 // @connect      howlongtobeat.com
+// @connect      backend.metacritic.com
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -28,6 +29,9 @@
   const GRID_PLUS_ID = 'steam-hltb-grid-plus';
   const GRID_FULL_ID = 'steam-hltb-grid-full';
   const GRID_ALL_ID = 'steam-hltb-grid-all';
+  const MC_ROW_ID = 'steam-metacritic-row';
+  const MC_GRID_ID = 'steam-metacritic-grid';
+  const MC_PILL_ID = 'steam-metacritic-pill';
   const SEARCH_URL = 'https://rutracker.org/forum/tracker.php?nm=';
   // RuTracker's f[] matches one forum and does NOT pull in its subforums, so the
   // whole "Игры" tree has to be spelled out. Windows: f=5 itself plus every genre
@@ -118,14 +122,20 @@
       '#appHubAppName + #' + BTN_ID + '{margin:10px 0 0;}' +
       '#' + BTN_ID + '.steam-rutracker-float{position:fixed;top:10px;right:10px;margin:0;' +
       'z-index:2147483647;box-shadow:0 2px 10px rgba(0,0,0,.4);}' +
-      '#' + PILL_ID + '{display:inline-block;margin-left:12px;vertical-align:middle;' +
+      '#' + PILL_ID + ',#' + MC_PILL_ID + '{display:inline-block;margin-left:12px;vertical-align:middle;' +
       'font-size:11px;line-height:1.3;color:#8f98a0;text-decoration:none;white-space:nowrap;}' +
-      '#' + PILL_ID + ':hover{color:#c6d4df;}' +
+      '#' + PILL_ID + ':hover,#' + MC_PILL_ID + ':hover{color:#c6d4df;}' +
       '#' + PILL_ID + ' svg{display:inline-block;vertical-align:-2px;margin-right:4px;}' +
       // Placeholder state: rows and the pill exist at full size while the lookup
       // runs, so the right column does not jump when the numbers land.
       '.steam-hltb-pending{color:#8f98a0;opacity:.65;cursor:default;}' +
-      '#' + PILL_ID + '.steam-hltb-pending:hover{color:#8f98a0;}';
+      '#' + PILL_ID + '.steam-hltb-pending:hover{color:#8f98a0;}' +
+      '.steam-mc-pending{color:#8f98a0;opacity:.65;cursor:default;}' +
+      '#' + MC_PILL_ID + '.steam-mc-pending:hover{color:#8f98a0;}' +
+      '.steam-mc-score{font-weight:600;}' +
+      '.steam-mc-high{color:#6dc849;}' +
+      '.steam-mc-mid{color:#ffbd3f;}' +
+      '.steam-mc-low{color:#ff6874;}';
     document.head.appendChild(style);
   }
 
@@ -274,21 +284,36 @@
   }
 
   // Steam titles are localized on ru pages, HLTB only knows English ones.
-  // appdetails is same-origin, so a plain fetch is enough.
-  async function steamDetails(appid) {
+  // appdetails is same-origin, so a plain fetch is enough. Both HLTB and
+  // Metacritic need it, so the promise is memoized per app id.
+  let detailsAppId = '';
+  let detailsPromise = null;
+
+  function requestSteamDetails(appid) {
     const controller = new AbortController();
     const timer = setTimeout(function () { controller.abort(); }, 10000);
-    try {
-      const response = await fetch('/api/appdetails?appids=' + appid + '&l=english', {
-        signal: controller.signal,
+    return fetch('/api/appdetails?appids=' + appid + '&l=english', {
+      signal: controller.signal,
+    })
+      .then(function (response) {
+        if (!response.ok) return null;
+        return response.json();
+      })
+      .then(function (json) {
+        const entry = json && json[appid];
+        return entry && entry.success ? entry.data : null;
+      })
+      .finally(function () {
+        clearTimeout(timer);
       });
-      if (!response.ok) return null;
-      const json = await response.json();
-      const entry = json && json[appid];
-      return entry && entry.success ? entry.data : null;
-    } finally {
-      clearTimeout(timer);
+  }
+
+  function steamDetails(appid) {
+    if (detailsAppId !== appid || !detailsPromise) {
+      detailsAppId = appid;
+      detailsPromise = requestSteamDetails(appid);
     }
+    return detailsPromise;
   }
 
   function yearFrom(value) {
@@ -538,6 +563,238 @@
     return known ? Promise.resolve(known) : lookup;
   }
 
+  // ---------------------------------------------------------------- Metacritic
+
+  const MC_SITE = 'https://www.metacritic.com';
+  const MC_BACKEND = 'https://backend.metacritic.com';
+  const MC_PAGE_URL = MC_BACKEND + '/composer/metacritic/pages/games-user-reviews/';
+  const MC_SEARCH_URL = MC_BACKEND + '/finder/metacritic/search/';
+  const MC_CACHE_PREFIX = 'steam-mc1:';
+
+  // Metacritic has no public API. Its page composer endpoint returns clean JSON
+  // with the product (and per-platform critic scores) plus the user score. The
+  // platform segment matters: the default page score is the lead platform's,
+  // which for a PC store page can be the wrong version (PS5 vs PC).
+  function metacriticSlug(url) {
+    const match = /\/game\/(?:[^/?#]+\/)*([^/?#]+)/i.exec(String(url || ''));
+    const slug = match && match[1].toLowerCase();
+    return slug && /^[a-z0-9-]+$/.test(slug) ? slug : '';
+  }
+
+  function metacriticSiteUrl(slug) {
+    return MC_SITE + '/game/' + slug + '/';
+  }
+
+  function mcParseJson(text) {
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      throw new Error('Metacritic: not JSON (endpoint moved or request blocked)');
+    }
+  }
+
+  function mcRequest(url) {
+    return new Promise(function (resolve, reject) {
+      GM_xmlhttpRequest({
+        method: 'GET',
+        url: url,
+        headers: { Referer: MC_SITE + '/', Accept: 'application/json' },
+        timeout: 15000,
+        onload: resolve,
+        onerror: function () { reject(new Error('Metacritic: network error')); },
+        ontimeout: function () { reject(new Error('Metacritic: timeout')); },
+      });
+    });
+  }
+
+  function mcCacheRead(appid) {
+    try {
+      const raw = localStorage.getItem(MC_CACHE_PREFIX + appid);
+      const record = raw && JSON.parse(raw);
+      if (!record || !record.slug) return null;
+      const hasCritics = typeof record.critics === 'number';
+      const hasUsers = typeof record.users === 'number';
+      return hasCritics || hasUsers ? record : null;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function mcCacheWrite(appid, record) {
+    record.ts = Date.now();
+    try {
+      localStorage.setItem(MC_CACHE_PREFIX + appid, JSON.stringify(record));
+    } catch (error) {
+      /* private mode or quota: the row just gets fetched again next time */
+    }
+  }
+
+  function mcFindComponent(components, name) {
+    for (let index = 0; index < (components || []).length; index += 1) {
+      const component = components[index];
+      const meta = component && component.meta;
+      const item = component && component.data && component.data.item;
+      if (meta && meta.componentName === name && item) return item;
+    }
+    return null;
+  }
+
+  function mcPage(slug) {
+    const url = MC_PAGE_URL + encodeURIComponent(slug) + '/platform/pc/web';
+    return mcRequest(url).then(function (response) {
+      if (response.status !== 200) throw new Error('Metacritic page: HTTP ' + response.status);
+      const json = mcParseJson(response.responseText);
+      const product = mcFindComponent(json && json.components, 'product');
+      const user = mcFindComponent(json && json.components, 'user-score-summary');
+      const platforms = product && Array.isArray(product.platforms) ? product.platforms : [];
+      const pc = platforms.find(function (entry) { return entry && entry.slug === 'pc'; });
+      const critic = pc && pc.criticScoreSummary;
+      const critics = critic && typeof critic.score === 'number' ? critic.score : null;
+      const users = user && typeof user.score === 'number' ? user.score : null;
+      if (critics === null && users === null) return null;
+      return {
+        slug: slug,
+        title: product && product.title,
+        pcYear: pc ? yearFrom(pc.releaseDate) : null,
+        critics: critics,
+        criticCount: (critic && critic.reviewCount) || 0,
+        users: users,
+        userCount: (user && user.reviewCount) || 0,
+      };
+    });
+  }
+
+  function mcSearch(name) {
+    const url =
+      MC_SEARCH_URL +
+      encodeURIComponent(name) +
+      '/web?offset=0&limit=20&mcoTypeId=13&componentName=search&componentType=SearchResult';
+    return mcRequest(url).then(function (response) {
+      if (response.status !== 200) throw new Error('Metacritic search: HTTP ' + response.status);
+      const json = mcParseJson(response.responseText);
+      const items = json && json.data && json.data.items;
+      return Array.isArray(items) ? items : [];
+    });
+  }
+
+  // Steam's appdetails normally carries the exact Metacritic URL. A few games
+  // have no metacritic block there (Black Myth: Wukong), so fall back to the
+  // Metacritic search: only an exact normalized title match with the same PC
+  // release year is accepted, and several verified candidates mean "ambiguous,
+  // show nothing". No fuzzy matching, no edition guessing.
+  async function mcFindByTitle(details) {
+    const name = cleanName(details.name);
+    const year = yearFrom(details.release_date && details.release_date.date);
+    if (!name || !year) return null;
+    const target = normTitle(name);
+    if (!target) return null;
+
+    const items = await mcSearch(name);
+    const seen = {};
+    const slugs = [];
+    items.forEach(function (item) {
+      if (!item || item.type !== 'game-title' || !item.slug) return;
+      if (normTitle(item.title) !== target || seen[item.slug]) return;
+      seen[item.slug] = true;
+      slugs.push(item.slug);
+    });
+    // Too many same-name entries is a sign of a generic title; leave it alone.
+    if (!slugs.length || slugs.length > 4) return null;
+
+    const verified = [];
+    for (const slug of slugs) {
+      const page = await mcPage(slug).catch(function (error) {
+        console.debug('[steam-mc]', error && (error.message || error));
+        return null;
+      });
+      if (!page) continue;
+      if (normTitle(page.title) !== target) continue;
+      if (page.pcYear !== year) continue;
+      verified.push({ slug: slug, page: page });
+    }
+
+    return verified.length === 1 ? verified[0] : null;
+  }
+
+  function mcRecord(source, details, page, slug) {
+    const critics =
+      page && typeof page.critics === 'number'
+        ? page.critics
+        : source && typeof source.score === 'number'
+          ? source.score
+          : null;
+    const users = page && typeof page.users === 'number' ? page.users : null;
+    if (critics === null && users === null) return null;
+    return {
+      slug: slug,
+      title: (page && page.title) || (details && details.name) || '',
+      critics: critics,
+      criticCount: (page && page.criticCount) || 0,
+      users: users,
+      userCount: (page && page.userCount) || 0,
+    };
+  }
+
+  async function resolveMetacritic(appid) {
+    const details = await steamDetails(appid).catch(function () { return null; });
+    if (!details || details.type !== 'game') return null;
+
+    const source = details.metacritic;
+    const slug = source ? metacriticSlug(source.url) : '';
+
+    if (slug) {
+      // Steam already knows the PC critic score: paint it while Metacritic answers.
+      // Skip that when a cached record is on screen so its user score does not
+      // blink back to a placeholder during the re-check.
+      if (!mcCacheRead(appid) && typeof source.score === 'number') {
+        const partial = mcRecord(source, details, null, slug);
+        if (partial) publishMetacritic(partial, false);
+      }
+
+      const page = await mcPage(slug).catch(function (error) {
+        console.debug('[steam-mc]', error && (error.message || error));
+        return null;
+      });
+      if (!page) return mcRecord(source, details, null, slug);
+
+      const record = mcRecord(source, details, page, slug);
+      if (!record) return null;
+      mcCacheWrite(appid, record);
+      publishMetacritic(record, true);
+      return record;
+    }
+
+    const found = await mcFindByTitle(details).catch(function (error) {
+      console.debug('[steam-mc]', error && (error.message || error));
+      return null;
+    });
+    if (!found) return null;
+
+    const record = mcRecord(null, details, found.page, found.slug);
+    if (!record) return null;
+    mcCacheWrite(appid, record);
+    publishMetacritic(record, true);
+    return record;
+  }
+
+  let mcLookup = null;
+
+  // Same stale-while-revalidate contract as HLTB: cached scores are painted at
+  // once, the Metacritic re-check always runs behind them, and a failed check
+  // leaves the numbers on screen instead of blanking the row.
+  function getMetacritic(appid) {
+    const known = mcCacheRead(appid);
+
+    if (!mcLookup) {
+      mcLookup = resolveMetacritic(appid).catch(function (error) {
+        console.debug('[steam-mc]', error && (error.message || error));
+        return null;
+      });
+    }
+
+    return known ? Promise.resolve(known) : mcLookup;
+  }
+
   function formatTime(seconds) {
     if (!seconds || seconds < 60) return '';
     const hours = Math.round(seconds / 3600);
@@ -557,6 +814,7 @@
   // True until the lookup produces a final answer: skeletons are only allowed
   // before that point, otherwise a row removed for having no data comes back.
   let awaiting = true;
+  let mcAwaiting = true;
 
   function hltbLink(record, value, title) {
     const link = document.createElement('a');
@@ -855,6 +1113,302 @@
     pill.appendChild(span);
   }
 
+  // ---------------------------------------------------------------- Metacritic rendering
+
+  function formatCount(value) {
+    return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function mcClass(kind, score) {
+    if (kind === 'critics') {
+      if (score >= 81) return 'steam-mc-high';
+      if (score >= 61) return 'steam-mc-mid';
+      return 'steam-mc-low';
+    }
+    if (score >= 7.5) return 'steam-mc-high';
+    if (score >= 5) return 'steam-mc-mid';
+    return 'steam-mc-low';
+  }
+
+  function mcHint(record, critics, users) {
+    const lines = ['Metacritic' + (record.title ? ' — “' + record.title + '”' : '') + ' (PC)'];
+    if (critics !== null) {
+      lines.push(
+        'Critics: ' + critics +
+        (record.criticCount ? ' (' + formatCount(record.criticCount) + ' critic reviews)' : '')
+      );
+    }
+    if (users !== null) {
+      lines.push(
+        'Users: ' + users.toFixed(1) +
+        (record.userCount ? ' (' + formatCount(record.userCount) + ' user ratings)' : '')
+      );
+    }
+    lines.push('Open on Metacritic');
+    return lines.join('\n');
+  }
+
+  function mcValues(record, final) {
+    if (!record || !record.slug) return null;
+    const critics = typeof record.critics === 'number' && isFinite(record.critics)
+      ? Math.round(record.critics) : null;
+    const users = typeof record.users === 'number' && isFinite(record.users)
+      ? record.users : null;
+    if (critics === null && users === null) return null;
+    return {
+      critics: critics,
+      users: users,
+      pendingUsers: critics !== null && users === null && final !== true,
+      hint: mcHint(record, critics, users),
+    };
+  }
+
+  function mcKey(record, values) {
+    return [
+      record.slug,
+      values.critics,
+      values.users,
+      values.pendingUsers ? 1 : 0,
+      record.criticCount || 0,
+      record.userCount || 0,
+      record.title || '',
+    ].join('|');
+  }
+
+  function mcAppend(parent, values) {
+    function score(text, cls) {
+      const span = document.createElement('span');
+      span.className = 'steam-mc-score ' + cls;
+      span.textContent = text;
+      return span;
+    }
+
+    if (values.critics !== null) {
+      parent.appendChild(document.createTextNode('Critics '));
+      parent.appendChild(score(String(values.critics), mcClass('critics', values.critics)));
+    }
+    if (values.critics !== null && (values.users !== null || values.pendingUsers)) {
+      parent.appendChild(document.createTextNode(' · '));
+    }
+    if (values.users !== null) {
+      parent.appendChild(document.createTextNode('Users '));
+      parent.appendChild(score(values.users.toFixed(1), mcClass('users', values.users)));
+    } else if (values.pendingUsers) {
+      parent.appendChild(document.createTextNode('Users '));
+      const dot = document.createElement('span');
+      dot.className = 'steam-mc-pending';
+      dot.textContent = PENDING;
+      parent.appendChild(dot);
+    }
+  }
+
+  function setMcPending(cell) {
+    if (!cell || cell.querySelector('a') || cell.querySelector('.steam-mc-pending')) return;
+    cell.removeAttribute('data-mc-key');
+    cell.textContent = '';
+    const dot = document.createElement('span');
+    dot.className = 'steam-mc-pending';
+    dot.textContent = PENDING;
+    cell.appendChild(dot);
+  }
+
+  function setMcCell(cell, record, final) {
+    if (!cell) return;
+    const values = mcValues(record, final);
+    if (!values) return;
+
+    const key = mcKey(record, values);
+    if (cell.dataset.mcKey === key && cell.querySelector('a')) return;
+
+    const link = document.createElement('a');
+    link.href = metacriticSiteUrl(record.slug);
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = values.hint;
+    mcAppend(link, values);
+
+    cell.dataset.mcKey = key;
+    cell.textContent = '';
+    cell.appendChild(link);
+  }
+
+  // The Metacritic row sits right under Steam's Recent/All reviews block and
+  // above Release Date, so it reads as part of the store header.
+  function placeMcRow(column, row) {
+    const reviews = column.querySelector('#userReviews');
+    if (reviews && reviews.parentNode === column) {
+      if (reviews.nextElementSibling !== row) reviews.insertAdjacentElement('afterend', row);
+      return;
+    }
+
+    const date = column.querySelector('.release_date');
+    if (date && date.parentNode === column) {
+      if (date.previousElementSibling !== row) date.insertAdjacentElement('beforebegin', row);
+      return;
+    }
+
+    if (row.parentNode !== column) column.appendChild(row);
+  }
+
+  function placeMcGrid(grid, pair) {
+    const firstHltb = document.getElementById(GRID_MAIN_ID + '-label');
+    if (firstHltb && firstHltb.parentNode === grid) {
+      firstHltb.insertAdjacentElement('beforebegin', pair[0]);
+      pair[0].insertAdjacentElement('afterend', pair[1]);
+    } else {
+      grid.appendChild(pair[0]);
+      grid.appendChild(pair[1]);
+    }
+  }
+
+  function ensureMcPill() {
+    let pill = document.getElementById(MC_PILL_ID);
+    if (pill) return pill;
+
+    const host = pillHost();
+    if (!host) return null;
+
+    pill = document.createElement('a');
+    pill.id = MC_PILL_ID;
+    pill.className = 'steam-mc-pending';
+    pill.textContent = 'Metacritic…';
+
+    addStyle();
+    const hltbPill = document.getElementById(PILL_ID);
+    if (hltbPill && hltbPill.parentNode) {
+      const afterHost = host.append
+        ? hltbPill.parentNode === host.node
+        : hltbPill.previousElementSibling === host.node;
+      if (afterHost) {
+        hltbPill.insertAdjacentElement('afterend', pill);
+        return pill;
+      }
+    }
+    if (host.append) host.node.appendChild(pill);
+    else host.node.insertAdjacentElement('afterend', pill);
+    return pill;
+  }
+
+  function renderMcPill(record, final) {
+    const values = mcValues(record, final);
+    if (!values) return false;
+    const pill = ensureMcPill();
+    if (!pill) return false;
+
+    const key = mcKey(record, values);
+    if (pill.dataset.mcKey === key && pill.hasAttribute('href')) return true;
+
+    pill.dataset.mcKey = key;
+    pill.classList.remove('steam-mc-pending');
+    pill.href = metacriticSiteUrl(record.slug);
+    pill.target = '_blank';
+    pill.rel = 'noopener noreferrer';
+    pill.title = values.hint;
+    pill.textContent = '';
+    mcAppend(pill, values);
+    return true;
+  }
+
+  function renderMcPending() {
+    if (!mcAwaiting) return;
+
+    const column = document.querySelector('.glance_ctn_responsive_left');
+    if (column) {
+      let row = document.getElementById(MC_ROW_ID);
+      if (row && row.parentNode !== column) {
+        row.remove();
+        row = null;
+      }
+      if (!row) row = glanceRow(MC_ROW_ID, 'Metacritic:');
+      placeMcRow(column, row);
+      setMcPending(row.querySelector('.summary.column'));
+    }
+
+    const grid = document.getElementById('appHeaderGridContainer');
+    if (grid) {
+      let cell = document.getElementById(MC_GRID_ID);
+      if (!cell) {
+        const pair = gridPair(MC_GRID_ID, 'Metacritic');
+        placeMcGrid(grid, pair);
+        cell = pair[1];
+      }
+      setMcPending(cell);
+    }
+
+    if (!column && !grid) ensureMcPill();
+  }
+
+  function clearMcPending() {
+    const row = document.getElementById(MC_ROW_ID);
+    if (row && !row.querySelector('a')) row.remove();
+
+    const cell = document.getElementById(MC_GRID_ID);
+    if (cell && !cell.querySelector('a')) {
+      const caption = document.getElementById(MC_GRID_ID + '-label');
+      if (caption) caption.remove();
+      cell.remove();
+    }
+
+    const pill = document.getElementById(MC_PILL_ID);
+    if (pill && !pill.hasAttribute('href')) pill.remove();
+  }
+
+  function renderMetacritic(record, final) {
+    if (!mcValues(record, final)) return false;
+
+    const column = document.querySelector('.glance_ctn_responsive_left');
+    const grid = document.getElementById('appHeaderGridContainer');
+
+    if (column) {
+      let row = document.getElementById(MC_ROW_ID);
+      if (row && row.parentNode !== column) {
+        row.remove();
+        row = null;
+      }
+      if (!row) row = glanceRow(MC_ROW_ID, 'Metacritic:');
+      placeMcRow(column, row);
+      setMcCell(row.querySelector('.summary.column'), record, final);
+    }
+
+    if (grid) {
+      let cell = document.getElementById(MC_GRID_ID);
+      if (!cell) {
+        const pair = gridPair(MC_GRID_ID, 'Metacritic');
+        placeMcGrid(grid, pair);
+        cell = pair[1];
+      }
+      setMcCell(cell, record, final);
+    }
+
+    if (!column && !grid) renderMcPill(record, final);
+    return true;
+  }
+
+  function publishMetacritic(record, final) {
+    if (!record) return;
+    renderMetacritic(record, final === true);
+  }
+
+  function ensureMcTimes() {
+    const appid = getAppId();
+    if (!appid) return;
+    if (typeof GM_xmlhttpRequest !== 'function') return;
+    if (!document.querySelector('.glance_ctn, .apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
+
+    renderMcPending();
+
+    getMetacritic(appid)
+      .then(function (record) {
+        mcAwaiting = false;
+        if (!record || !renderMetacritic(record, true)) clearMcPending();
+      })
+      .catch(function (error) {
+        mcAwaiting = false;
+        clearMcPending();
+        console.debug('[steam-mc]', error && (error.message || error));
+      });
+  }
+
   function ensureTimes() {
     const appid = getAppId();
     if (!appid) return;
@@ -909,6 +1463,7 @@
   }
 
   ensureButton();
+  ensureMcTimes();
   ensureTimes();
 
   // Steam renders parts of the header after load and on resize (responsive layout),
@@ -923,6 +1478,7 @@
       // floating fallback on every page.
       if (!document.querySelector('.apphub_OtherSiteInfo, #appHubAppName, .apphub_AppName')) return;
       ensureButton();
+      ensureMcTimes();
       ensureTimes();
     });
   }).observe(document.body, { childList: true, subtree: true });

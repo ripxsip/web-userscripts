@@ -101,7 +101,7 @@
   function isSupportedPage() {
     if (IS_KP) return /^\/(film|series)\/\d+\/?$/.test(location.pathname);
     if (IS_LB) {
-      return /^\/film\/[^\/]+(?:\/(?:cast|crew|details|genres|releases))?\/?$/.test(
+      return /^\/film\/[^/]+(?:\/(?:cast|crew|details|genres|releases))?\/?$/.test(
         location.pathname
       );
     }
@@ -591,7 +591,7 @@
         timeout: 8000,
         onload(response) {
           const finalUrl = response.finalUrl || response.responseURL || '';
-          if (/^https:\/\/letterboxd\.com\/film\/[^\/]+\/?/i.test(finalUrl)) {
+          if (/^https:\/\/letterboxd\.com\/film\/[^/]+\/?/i.test(finalUrl)) {
             finish({ url: finalUrl, notFound: false });
             return;
           }

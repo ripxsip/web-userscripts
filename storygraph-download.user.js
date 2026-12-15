@@ -481,7 +481,6 @@
   // ---------------------------------------------------------------- rendering
 
   let activeUuid = '';
-  let activeBook = null;
   let activeRecord = null;
   let pendingUuid = '';
 
@@ -671,7 +670,6 @@
     // the known state, never a second lookup.
     if (book.uuid !== activeUuid) {
       activeUuid = book.uuid;
-      activeBook = book;
       activeRecord = cacheRead(book.uuid);
     }
 

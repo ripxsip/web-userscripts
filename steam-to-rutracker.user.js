@@ -640,7 +640,10 @@
   }
 
   function mcPage(slug) {
-    const url = MC_PAGE_URL + encodeURIComponent(slug) + '/platform/pc/web';
+    // Without an explicit filterBySentiment the composer sometimes drops the
+    // user-score-summary component (Gwent: The Witcher Card Game) while still
+    // returning the critic score; "all" makes the user summary load reliably.
+    const url = MC_PAGE_URL + encodeURIComponent(slug) + '/platform/pc/web?filterBySentiment=all';
     return mcRequest(url).then(function (response) {
       if (response.status !== 200) throw new Error('Metacritic page: HTTP ' + response.status);
       const json = mcParseJson(response.responseText);

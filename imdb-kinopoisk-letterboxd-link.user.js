@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb ↔ Кинопоиск ↔ Letterboxd
 // @namespace    local.crosslink
-// @version      1.4.6
+// @version      1.4.7
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-kinopoisk-letterboxd-link.user.js
 // @description  Кнопки перехода между IMDb, Кинопоиском и Letterboxd, поиска на RuTracker и просмотра на kinokino.win
@@ -120,10 +120,12 @@
     try {
       const url = new URL(kinopoiskHref, 'https://www.kinopoisk.ru');
       if (!/(^|\.)kinopoisk\.ru$/i.test(url.hostname)) return null;
+      if (!/^\/(film|series)\/\d+\/?$/.test(url.pathname)) return null;
 
       url.protocol = 'https:';
       url.hostname = KINOKINO_HOST;
       url.port = '';
+      url.search = '';
       url.hash = '';
       return url.href;
     } catch (_) {
@@ -133,9 +135,16 @@
 
   // На IMDb иногда есть прямая ссылка на Кинопоиск в блоке External links.
   // Если её нет в готовых ссылках, ищем URL фильма в данных страницы.
-  let imdbRawScanPath = null;
+  // Cache the scan by path and DOM version: repeated calls must reuse the
+  // found link, while DOM changes trigger a rescan.
+  let domVersion = 0;
+  let imdbScanCache = { path: null, version: -1, href: null };
 
   function imdbKinopoiskHref() {
+    if (imdbScanCache.path === location.pathname && imdbScanCache.href) {
+      return imdbScanCache.href;
+    }
+
     const found = new Map();
 
     for (const anchor of document.querySelectorAll('a[href*="kinopoisk.ru"]')) {
@@ -156,33 +165,41 @@
         .filter(Boolean)
         .join(' ');
 
-      if (/kinopoisk|кинопоиск/i.test(label)) return result;
+      if (/kinopoisk|кинопоиск/i.test(label)) {
+        imdbScanCache = { path: location.pathname, version: domVersion, href: result };
+        return result;
+      }
       found.set(`${match[1].toLowerCase()}/${match[2]}`, result);
     }
 
-    if (found.size === 1) return [...found.values()][0];
-
-    if (imdbRawScanPath !== location.pathname) {
-      imdbRawScanPath = location.pathname;
-      const raw = document.documentElement.innerHTML
-        .replace(/\\\//g, '/')
-        .replace(/%2f/gi, '/')
-        .replace(/%3a/gi, ':');
-      const rawFound = new Map();
-
-      for (const match of raw.matchAll(
-        /(?:https?:)?\/\/(?:www\.)?kinopoisk\.ru\/(film|series)\/(\d+)/gi
-      )) {
-        rawFound.set(
-          `${match[1].toLowerCase()}/${match[2]}`,
-          `https://www.kinopoisk.ru/${match[1].toLowerCase()}/${match[2]}/`
-        );
-      }
-
-      if (rawFound.size === 1) return [...rawFound.values()][0];
+    if (found.size === 1) {
+      const result = [...found.values()][0];
+      imdbScanCache = { path: location.pathname, version: domVersion, href: result };
+      return result;
     }
 
-    return null;
+    if (imdbScanCache.path === location.pathname && imdbScanCache.version === domVersion) {
+      return imdbScanCache.href;
+    }
+
+    const raw = document.documentElement.innerHTML
+      .replace(/\\\//g, '/')
+      .replace(/%2f/gi, '/')
+      .replace(/%3a/gi, ':');
+    const rawFound = new Map();
+
+    for (const match of raw.matchAll(
+      /(?:https?:)?\/\/(?:www\.)?kinopoisk\.ru\/(film|series)\/(\d+)/gi
+    )) {
+      rawFound.set(
+        `${match[1].toLowerCase()}/${match[2]}`,
+        `https://www.kinopoisk.ru/${match[1].toLowerCase()}/${match[2]}/`
+      );
+    }
+
+    const rawHref = rawFound.size === 1 ? [...rawFound.values()][0] : null;
+    imdbScanCache = { path: location.pathname, version: domVersion, href: rawHref };
+    return rawHref;
   }
 
   // На странице фильма Letterboxd обычно есть прямая ссылка на IMDb.
@@ -353,7 +370,7 @@
   const wdLookupCache = new Map();
   const wdLookupPending = new Map();
 
-  // Точный поиск по IMDb ID через Wikidata (P345 -> P2603).
+  // Exact lookup by IMDb ID via Wikidata (P345 -> P2603 for films, P2604 for series).
   function resolveKinopoiskByWikidata(imdbId, isSeries, onDone) {
     if (typeof GM_xmlhttpRequest !== 'function' || !imdbId) {
       onDone(null);
@@ -383,7 +400,8 @@
       for (const callback of callbacks) callback(href);
     };
 
-    const sparql = `SELECT ?kp WHERE { ?item wdt:P345 "${cleanId}" . ?item wdt:P2603 ?kp . } LIMIT 1`;
+    const property = isSeries ? 'P2604' : 'P2603';
+    const sparql = `SELECT ?kp WHERE { ?item wdt:P345 "${cleanId}" . ?item wdt:${property} ?kp . } LIMIT 1`;
 
     try {
       GM_xmlhttpRequest({
@@ -444,12 +462,13 @@
     ].join('|');
 
     if (filmLookupCache.has(key)) {
-      onDone(filmLookupCache.get(key));
+      const cached = filmLookupCache.get(key);
+      onDone(cached.href, cached.authoritative);
       return;
     }
     if (filmLookupPending.has(key)) {
       const state = filmLookupPending.get(key);
-      if (state.bestHref) onDone(state.bestHref);
+      if (state.bestHref) onDone(state.bestHref, state.bestAuthoritative);
       state.callbacks.push(onDone);
       return;
     }
@@ -469,9 +488,9 @@
 
       state.bestHref = href;
       if (authoritative) state.bestAuthoritative = true;
-      filmLookupCache.set(key, href);
+      filmLookupCache.set(key, { href, authoritative: state.bestAuthoritative });
 
-      for (const callback of state.callbacks) callback(href);
+      for (const callback of state.callbacks) callback(href, authoritative);
     };
 
     const doneOne = () => {
@@ -619,10 +638,32 @@
     }
   }
 
+  // Extract the year from a release date or a parenthesized year, not from
+  // the first 4-digit number in the title (e.g. "1917 (2019)", "Blade Runner 2049 (2017)").
   function yearOf(...values) {
-    for (const value of values) {
-      const match = String(value || '').match(/\d{4}/);
-      if (match) return match[0];
+    const texts = values.map((value) => String(value || '').trim()).filter(Boolean);
+
+    for (const text of texts) {
+      const paren = text.match(/\((\d{4})(?:\s*[–—-]\s*\d{0,4})?\)/);
+      if (paren) return paren[1];
+    }
+
+    const months =
+      '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|январ[ья]|феврал[ья]|марта?|апрел[ья]|ма[йя]|июн[ья]|июл[ья]|августа?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья])';
+    const monthDate = new RegExp(`(?:${months})\\.?\\s+\\d{1,2},?\\s+(\\d{4})\\b|\\b\\d{1,2}\\s+(?:${months})\\.?\\s+(\\d{4})`, 'i');
+
+    for (const text of texts) {
+      const date = text.match(/^(\d{4})[-/.]\d{1,2}(?:[-/.]\d{1,2})?(?:\D|$)/);
+      if (date) return date[1];
+
+      const year = text.match(/^(\d{4})$/);
+      if (year) return year[1];
+
+      const range = text.match(/^(\d{4})\s*[–—-]\s*(?:\d{4})?$/);
+      if (range) return range[1];
+
+      const dated = text.match(monthDate);
+      if (dated) return dated[1] || dated[2];
     }
     return '';
   }
@@ -903,6 +944,25 @@
     return IS_LB ? letterboxdInfo() : imdbSearchInfo();
   }
 
+  // Link source priority: fuzzy search results must not overwrite direct
+  // links or authoritative Wikidata matches, while direct links may replace
+  // fuzzy results that arrived earlier.
+  const LINK_SOURCE_RANK = { search: 0, wikidata: 2, direct: 3 };
+
+  function applyLink(button, href, source) {
+    if (!button?.isConnected || !href) return false;
+
+    const currentSource = button.dataset.source || 'search';
+    const currentRank = LINK_SOURCE_RANK[currentSource] ?? 0;
+    const nextRank = LINK_SOURCE_RANK[source] ?? 0;
+    if (nextRank < currentRank) return false;
+
+    button.href = href;
+    button.dataset.source = source;
+    if (source === 'direct' || source === 'wikidata') button.dataset.exact = '1';
+    return true;
+  }
+
   function kinopoiskTarget() {
     const info = searchInfo();
     if (!info.query && !info.imdbId) return null;
@@ -910,6 +970,7 @@
     return {
       id: KP_BTN_ID,
       href: `https://www.kinopoisk.ru/index.php?kp_query=${enc(info.query || info.imdbId)}`,
+      source: 'search',
       label: 'Кинопоиск ↗',
       title: 'Открыть на Кинопоиске',
       bg: '#ff5500',
@@ -917,15 +978,13 @@
       refine(button) {
         const directHref = IS_LB ? null : imdbKinopoiskHref();
         if (directHref) {
-          button.href = directHref;
-          button.dataset.exact = '1';
+          applyLink(button, directHref, 'direct');
           return;
         }
 
-        resolveKinopoiskFilm(info, (resolvedHref) => {
+        resolveKinopoiskFilm(info, (resolvedHref, authoritative) => {
           if (!button.isConnected || !resolvedHref) return;
-          button.href = resolvedHref;
-          button.dataset.exact = '1';
+          applyLink(button, resolvedHref, authoritative ? 'wikidata' : 'search');
         });
       },
     };
@@ -945,6 +1004,7 @@
         title: 'Открыть на IMDb',
         bg: '#f5c518',
         fg: '#000000',
+        source: directHref ? 'direct' : 'search',
         exact: Boolean(directHref),
         refine(button) {
           if (directHref || !info.title) return;
@@ -1044,10 +1104,9 @@
     };
   }
 
-  // «Смотреть онлайн»: тот же адрес фильма, но на зеркале kinokino.win.
+  // "Watch online": link to kinokino.win only for /film|series/<id>/ cards.
+  // Until the ID is resolved, the button points to Kinopoisk search instead.
   function watchTarget() {
-    const isSearch = (value) => value.includes('/index.php?kp_query=');
-
     if (IS_KP) {
       const href = toKinokino(
         `https://www.kinopoisk.ru${location.pathname.replace(/\/?$/, '/')}`
@@ -1057,6 +1116,7 @@
       return {
         id: WATCH_BTN_ID,
         href,
+        source: 'direct',
         label: 'Смотреть онлайн',
         title: 'Смотреть на kinokino.win',
         bg: '#0f9d58',
@@ -1066,32 +1126,31 @@
 
     const info = searchInfo();
     const directHref = IS_LB ? null : imdbKinopoiskHref();
-    const kpHref =
-      directHref ||
-      (info.query || info.imdbId
+    const directWatchHref = directHref ? toKinokino(directHref) : null;
+    const searchHref =
+      info.query || info.imdbId
         ? `https://www.kinopoisk.ru/index.php?kp_query=${enc(info.query || info.imdbId)}`
-        : null);
-    const href = toKinokino(kpHref);
+        : null;
+    const href = directWatchHref || searchHref;
     if (!href) return null;
 
     return {
       id: WATCH_BTN_ID,
       href,
+      source: directWatchHref ? 'direct' : 'search',
+      exact: Boolean(directWatchHref),
       label: 'Смотреть онлайн',
       title: 'Смотреть на kinokino.win',
       bg: '#0f9d58',
       fg: '#ffffff',
       refine(button) {
-        if (directHref || !isSearch(button.href)) return;
+        if (directWatchHref) return;
 
-        resolveKinopoiskFilm(info, (resolvedHref) => {
-          if (!button.isConnected) return;
+        resolveKinopoiskFilm(info, (resolvedHref, authoritative) => {
+          if (!button.isConnected || !resolvedHref) return;
 
           const watchHref = toKinokino(resolvedHref);
-          if (watchHref) {
-            button.href = watchHref;
-            button.dataset.exact = '1';
-          }
+          if (watchHref) applyLink(button, watchHref, authoritative ? 'wikidata' : 'search');
         });
       },
     };
@@ -1133,34 +1192,33 @@
     if (IS_LB) {
       const directImdb = letterboxdImdbHref();
       const imdbBtn = document.getElementById(IMDB_BTN_ID);
-      if (directImdb && imdbBtn?.isConnected && imdbBtn.dataset.exact !== '1') {
-        imdbBtn.href = directImdb;
-        imdbBtn.dataset.exact = '1';
+      if (directImdb && imdbBtn?.isConnected) {
+        applyLink(imdbBtn, directImdb, 'direct');
       }
 
       const imdbId = letterboxdImdbId();
       const watchBtn = document.getElementById(WATCH_BTN_ID);
+      const kpBtn = document.getElementById(KP_BTN_ID);
+      const canUpgrade = (button) =>
+        Boolean(button?.isConnected) &&
+        (button.dataset.source || 'search') !== 'direct' &&
+        button.dataset.source !== 'wikidata';
+
       if (
         imdbId &&
         watchBtn?.isConnected &&
-        watchBtn.href.includes('/index.php?kp_query=') &&
-        watchBtn.dataset.wd !== '1'
+        watchBtn.dataset.wd !== '1' &&
+        (canUpgrade(watchBtn) || canUpgrade(kpBtn))
       ) {
         watchBtn.dataset.wd = '1';
         resolveKinopoiskByWikidata(imdbId, false, (resolvedHref) => {
           if (!resolvedHref) return;
-          const kpBtn = document.getElementById(KP_BTN_ID);
-          if (kpBtn?.isConnected && kpBtn.href.includes('/index.php?kp_query=')) {
-            kpBtn.href = resolvedHref;
-            kpBtn.dataset.exact = '1';
-          }
-          if (watchBtn.isConnected && watchBtn.href.includes('/index.php?kp_query=')) {
-            const watchHref = toKinokino(resolvedHref);
-            if (watchHref) {
-              watchBtn.href = watchHref;
-              watchBtn.dataset.exact = '1';
-            }
-          }
+          const kpBtnNow = document.getElementById(KP_BTN_ID);
+          applyLink(kpBtnNow, resolvedHref, 'wikidata');
+          const watchBtnNow = document.getElementById(WATCH_BTN_ID);
+          if (!watchBtnNow?.isConnected) return;
+          const watchHref = toKinokino(resolvedHref);
+          if (watchHref) applyLink(watchBtnNow, watchHref, 'wikidata');
         });
       }
       return;
@@ -1170,18 +1228,12 @@
     if (!kpDirect) return;
 
     const kpBtn = document.getElementById(KP_BTN_ID);
-    if (kpBtn?.isConnected && kpBtn.href.includes('/index.php?kp_query=')) {
-      kpBtn.href = kpDirect;
-      kpBtn.dataset.exact = '1';
-    }
+    applyLink(kpBtn, kpDirect, 'direct');
 
     const watchBtn = document.getElementById(WATCH_BTN_ID);
-    if (watchBtn?.isConnected && watchBtn.href.includes('/index.php?kp_query=')) {
+    if (watchBtn?.isConnected) {
       const href = toKinokino(kpDirect);
-      if (href) {
-        watchBtn.href = href;
-        watchBtn.dataset.exact = '1';
-      }
+      if (href) applyLink(watchBtn, href, 'direct');
     }
   }
 
@@ -1270,6 +1322,7 @@
       button.textContent = target.label;
       button.title = target.title;
       button.dataset.path = location.pathname;
+      button.dataset.source = target.source || 'search';
       if (target.exact) button.dataset.exact = '1';
       button.style.cssText = `${BASE_CSS.join(';')};${size};background:${target.bg};color:${target.fg}`;
 
@@ -1295,5 +1348,8 @@
   }
 
   render();
-  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+  new MutationObserver(() => {
+    domVersion += 1;
+    schedule();
+  }).observe(document.body, { childList: true, subtree: true });
 })();

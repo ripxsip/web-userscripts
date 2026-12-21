@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RateYourMusic → Nicotine+
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.1.3
+// @version      1.1.4
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/rym-to-nicotine/rym-to-nicotine.user.js
 // @description  Sends RateYourMusic releases to the local RYM Bridge plugin in Nicotine+, YouTube and Spotify: buttons on release pages, a download arrow next to every discography title on artist pages.
@@ -138,13 +138,15 @@
   }
 
   function copyText(value) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(value).catch(function () {
-        return legacyCopy(value);
-      });
+    function fallback() {
+      if (!legacyCopy(value)) throw new Error('copy_failed');
     }
 
-    return Promise.resolve(legacyCopy(value));
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(value).catch(fallback);
+    }
+
+    return Promise.resolve().then(fallback);
   }
 
   function legacyCopy(value) {
@@ -153,13 +155,19 @@
     area.setAttribute('readonly', '');
     area.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none;';
     document.body.appendChild(area);
+    area.focus();
     area.select();
 
+    let copied = false;
     try {
-      document.execCommand('copy');
+      copied = Boolean(document.execCommand('copy'));
+    } catch (err) {
+      copied = false;
     } finally {
       area.remove();
     }
+
+    return copied;
   }
 
   let toastTimer = null;

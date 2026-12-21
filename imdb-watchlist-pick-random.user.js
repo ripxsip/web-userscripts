@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IMDb Watchlist — Pick Random
 // @namespace    https://github.com/imdb-watchlist-pick-random
-// @version      1.1.0
+// @version      1.1.1
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/imdb-watchlist-pick-random.user.js
 // @description  Adds a "Pick random" button next to the sort control on an IMDb watchlist, chart (Top 250) or any list, and opens a random movie or TV show from it.
@@ -28,6 +28,20 @@
     '[data-testid="list-page-mc-list-content"], [data-testid="chart-layout-main-column"]';
 
   const CHART_ROOT_SELECTOR = '[data-testid="chart-layout-main-column"]';
+  const LIST_ITEM_SELECTOR = 'li.ipc-metadata-list-summary-item, .ipc-poster-card';
+  const PRIMARY_LINK_SELECTORS = [
+    'a.ipc-title-link-wrapper[href*="/title/tt"]',
+    '.ipc-poster-card__poster[href*="/title/tt"]',
+    'h3 a[href*="/title/tt"]',
+    'a[href*="/title/tt"]'
+  ];
+
+  // IMDb paginates long watchlists and lists at 250 titles per page.
+  const PAGE_SIZE = 250;
+  const MAX_PAGES = 50;
+
+  // __NEXT_DATA__ is a snapshot of the URL the document was loaded with.
+  const INITIAL_URL_KEY = urlStateKey(window.location.href);
 
   // A small die icon, drawn in currentColor so it matches IMDb's light/dark themes.
   const DICE_ICON =
@@ -94,26 +108,87 @@
     return 'list';
   }
 
-  function listRoot() {
-    return document.querySelector(LIST_ROOT_SELECTOR) || document.documentElement;
+  function urlStateKey(href) {
+    try {
+      const url = new URL(href);
+      return url.pathname + url.search;
+    } catch (err) {
+      return String(href);
+    }
+  }
+
+  function currentPageNumber(href) {
+    try {
+      const url = new URL(href);
+      const page = parseInt(url.searchParams.get('page') || '1', 10);
+      return page > 0 ? page : 1;
+    } catch (err) {
+      return 1;
+    }
+  }
+
+  function pageUrl(href, page) {
+    const url = new URL(href);
+    if (page <= 1) url.searchParams.delete('page');
+    else url.searchParams.set('page', String(page));
+    return url.toString();
+  }
+
+  function listItemNodes(scope) {
+    if (!scope || !scope.querySelectorAll) return [];
+
+    const nodes = Array.from(scope.querySelectorAll(LIST_ITEM_SELECTOR));
+    return nodes.filter(function (node) {
+      const parent = node.parentElement;
+      const ancestor = parent && parent.closest
+        ? parent.closest(LIST_ITEM_SELECTOR)
+        : null;
+      return !ancestor || !scope.contains(ancestor);
+    });
+  }
+
+  function primaryTitleId(item) {
+    for (const selector of PRIMARY_LINK_SELECTORS) {
+      const link = item.querySelector(selector);
+      if (!link) continue;
+      const match = (link.getAttribute('href') || '').match(/\/title\/(tt\d+)/);
+      if (match) return match[1];
+    }
+    return null;
+  }
+
+  function extractList(scope) {
+    const items = listItemNodes(scope);
+    const ids = [];
+
+    for (const item of items) {
+      const id = primaryTitleId(item);
+      if (id) ids.push(id);
+    }
+
+    return { itemCount: items.length, ids: ids };
+  }
+
+  function readDomList() {
+    const root = document.querySelector(LIST_ROOT_SELECTOR);
+    const list = extractList(root || document);
+
+    return {
+      root: root,
+      itemCount: list.itemCount,
+      ids: list.ids,
+      idsKey: list.ids.join(',')
+    };
   }
 
   function idsFromDom() {
-    const ids = new Set();
-    const root = document.querySelector(LIST_ROOT_SELECTOR);
-    const links = root
-      ? root.querySelectorAll('a[href*="/title/tt"]')
-      : document.querySelectorAll(
-          'li.ipc-metadata-list-summary-item a[href*="/title/tt"], ' +
-          '.ipc-poster-card a[href*="/title/tt"]'
-        );
+    return readDomList().ids;
+  }
 
-    links.forEach(function (link) {
-      const match = (link.getAttribute('href') || '').match(/\/title\/(tt\d+)/);
-      if (match) ids.add(match[1]);
-    });
-
-    return Array.from(ids);
+  function listStateMatches(bound) {
+    if (urlStateKey(window.location.href) !== bound.urlKey) return false;
+    const current = readDomList();
+    return current.root === bound.root && current.idsKey === bound.idsKey;
   }
 
   function totalFromPage() {
@@ -176,56 +251,164 @@
     el.textContent = text;
   }
 
-  // Charts render every title at once. Watchlists and long lists start with a
-  // first batch and load the rest while scrolling, so we accumulate DOM ids.
-  // The DOM is preferred over __NEXT_DATA__ because it reflects the current
-  // sort order and filters.
-  async function collectIds() {
-    const list = getListData();
-    const search = list.search;
-    const expected = totalFromPage() || list.total || null;
+  async function waitForListDom(startKey) {
+    const deadline = Date.now() + 4000;
+    let lastRoot = null;
+    let lastCount = -1;
+    let stable = 0;
+    let emptyStable = 0;
 
-    let ids = uniqueIds(idsFromDom());
+    while (Date.now() < deadline) {
+      if (urlStateKey(window.location.href) !== startKey) return 'changed';
+      const state = readDomList();
 
-    if (document.querySelector(CHART_ROOT_SELECTOR)) {
-      return ids.length ? ids : uniqueIds(idsFromSearch(search));
-    }
-
-    // Before React renders the list, fall back to the page payload.
-    if (!ids.length) ids = uniqueIds(idsFromSearch(search));
-
-    const seen = new Set(ids);
-    const hasNextPage = !!(search && search.pageInfo && search.pageInfo.hasNextPage);
-
-    if (hasNextPage || (expected !== null && ids.length < expected)) {
-      const root = listRoot();
-      let lastCount = -1;
-      let stalled = 0;
-
-      for (let attempt = 0; attempt < 120; attempt++) {
-        if (expected !== null && seen.size >= expected) break;
-
-        setStatus('Loading ' + pageKind() + '… ' + seen.size + (expected ? ' / ' + expected : ''));
-
-        root.scrollIntoView({ block: 'end' });
-        window.scrollTo(0, document.documentElement.scrollHeight);
-        await sleep(500);
-
-        for (const id of idsFromDom()) seen.add(id);
-
-        if (seen.size === lastCount) {
-          stalled++;
-          if (stalled >= 12) break;
-        } else {
-          stalled = 0;
-          lastCount = seen.size;
-        }
+      if (state.itemCount > 0) {
+        if (state.root === lastRoot && state.itemCount === lastCount) stable++;
+        else stable = 0;
+        if (stable >= 1) return 'ready';
+      } else if (state.root) {
+        if (state.root === lastRoot && state.itemCount === lastCount) emptyStable++;
+        else emptyStable = 0;
+        if (emptyStable >= 5 && document.readyState === 'complete') return 'empty';
+      } else {
+        stable = 0;
+        emptyStable = 0;
       }
 
-      ids = Array.from(seen);
+      lastRoot = state.root;
+      lastCount = state.itemCount;
+      await sleep(150);
     }
 
-    return uniqueIds(ids);
+    if (urlStateKey(window.location.href) !== startKey) return 'changed';
+    const state = readDomList();
+    if (state.itemCount > 0) return 'ready';
+    if (state.root) return 'empty';
+    return 'missing';
+  }
+
+  async function fetchListPage(url) {
+    const response = await fetch(url, {
+      credentials: 'same-origin',
+      headers: { Accept: 'text/html' }
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+
+    const html = await response.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const root = doc.querySelector(LIST_ROOT_SELECTOR);
+    return extractList(root || doc);
+  }
+
+  // Charts render every title at once. Long watchlists and lists are paginated
+  // at 250 titles per page and do not load more on scroll, so the remaining
+  // pages are fetched with the current query (sort, filter, view) preserved.
+  // The rendered DOM is authoritative; __NEXT_DATA__ is only a fallback before
+  // render and only when its URL still matches the current page.
+  async function collectIds() {
+    const startUrl = window.location.href;
+    const startKey = urlStateKey(startUrl);
+    const snapshotValid = startKey === INITIAL_URL_KEY;
+    const list = snapshotValid ? getListData() : { search: null, total: null };
+
+    const domStatus = await waitForListDom(startKey);
+    if (domStatus === 'changed') {
+      throw new Error('The list changed while loading titles. Please try again.');
+    }
+
+    const initialDom = readDomList();
+    const isChart = !!document.querySelector(CHART_ROOT_SELECTOR);
+
+    if (isChart) {
+      if (initialDom.itemCount > 0) return uniqueIds(initialDom.ids);
+      if (initialDom.root) return [];
+      return snapshotValid ? uniqueIds(idsFromSearch(list.search)) : [];
+    }
+
+    // An existing list container with no items is an empty (filtered) list.
+    // Never fall back to the stale __NEXT_DATA__ snapshot in that case.
+    if (initialDom.root && initialDom.itemCount === 0) return [];
+
+    let ids = uniqueIds(initialDom.ids);
+    let collectedItems = initialDom.itemCount;
+
+    if (!ids.length && !initialDom.root) {
+      if (!snapshotValid) return [];
+      ids = uniqueIds(idsFromSearch(list.search));
+      collectedItems = ids.length;
+    }
+
+    const seen = new Set(ids);
+    const pageTotal = totalFromPage();
+    const expected = pageTotal || (snapshotValid ? list.total : null) || null;
+    const currentPage = currentPageNumber(startUrl);
+
+    let totalPages;
+    if (expected !== null) {
+      totalPages = Math.min(MAX_PAGES, Math.max(currentPage, Math.ceil(expected / PAGE_SIZE)));
+    } else {
+      totalPages = Math.min(
+        MAX_PAGES,
+        currentPage + (initialDom.itemCount >= PAGE_SIZE ? 1 : 0)
+      );
+    }
+
+    const bound = {
+      urlKey: startKey,
+      root: initialDom.root,
+      idsKey: initialDom.ids.join(',')
+    };
+    const kind = pageKind();
+    let page = 1;
+
+    while (page <= totalPages) {
+      if (page === currentPage) {
+        page++;
+        continue;
+      }
+      if (expected !== null && collectedItems >= expected) break;
+      if (!listStateMatches(bound)) {
+        throw new Error('The list changed while loading titles. Please try again.');
+      }
+
+      setStatus('Loading ' + kind + '… ' + seen.size + (expected ? ' / ' + expected : ''));
+
+      let result;
+      try {
+        result = await fetchListPage(pageUrl(startUrl, page));
+      } catch (err) {
+        console.warn('[IMDb Pick Random] Could not load page ' + page + ':', err);
+        break;
+      }
+
+      if (!listStateMatches(bound)) {
+        throw new Error('The list changed while loading titles. Please try again.');
+      }
+      if (!result.itemCount) break;
+
+      let added = 0;
+      for (const id of result.ids) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          added++;
+        }
+      }
+      collectedItems += result.itemCount;
+
+      // No new ids usually means the site ignored the page parameter.
+      if (!added) break;
+
+      if (expected === null && result.itemCount >= PAGE_SIZE && page < MAX_PAGES) {
+        totalPages = Math.min(MAX_PAGES, Math.max(totalPages, page + 1));
+      }
+      page++;
+    }
+
+    if (!listStateMatches(bound)) {
+      throw new Error('The list changed while loading titles. Please try again.');
+    }
+
+    return uniqueIds(Array.from(seen));
   }
 
   function randomIndex(length) {
@@ -245,6 +428,20 @@
   }
 
   let picking = false;
+
+  function resetPickingState() {
+    picking = false;
+
+    const button = document.getElementById(BTN_ID);
+    if (button) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      const label = button.querySelector('.ipc-btn__text');
+      if (label) label.textContent = 'Pick random';
+    }
+
+    setStatus('');
+  }
 
   async function pickRandomTitle() {
     if (picking) return;
@@ -269,6 +466,14 @@
 
       const id = ids[randomIndex(ids.length)];
       setStatus('Opening a random title…');
+
+      // Reset before navigating so a bfcache restore never brings back a
+      // disabled "Picking…" button.
+      picking = false;
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      if (label) label.textContent = originalLabel;
+
       window.location.assign(TITLE_URL + id + '/');
     } catch (err) {
       console.error('[IMDb Pick Random]', err);
@@ -318,6 +523,12 @@
     // Insert before the sort control, i.e. directly to the left of "List order".
     sortContainer.insertBefore(button, sortContainer.firstElementChild);
   }
+
+  window.addEventListener('pageshow', function (event) {
+    if (!event.persisted) return;
+    resetPickingState();
+    ensureButton();
+  });
 
   ensureButton();
 

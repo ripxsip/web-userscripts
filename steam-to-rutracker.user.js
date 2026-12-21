@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Steam → RuTracker
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.8.0
+// @version      1.8.1
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/steam-to-rutracker.user.js
 // @description  Adds a "Скачать" button on Steam store pages that opens a RuTracker search, plus HowLongToBeat playtimes and Metacritic scores in the store's right column.
@@ -175,6 +175,14 @@
     }
   }
 
+  function cacheRemove(appid) {
+    try {
+      localStorage.removeItem(CACHE_PREFIX + appid);
+    } catch (error) {
+      /* private mode or quota: nothing to clear */
+    }
+  }
+
   function parseJson(text, what) {
     try {
       return JSON.parse(text);
@@ -259,17 +267,17 @@
   // only reliable way to tell "Doom (1993)" from "Doom (2016)".
   function hltbGame(id) {
     return request(HLTB + '/game/' + id).then(function (response) {
-      if (response.status !== 200) return null;
+      if (response.status !== 200) throw new Error('HLTB game: HTTP ' + response.status);
       const script = response.responseText.match(
         /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/
       );
-      if (!script) return null;
+      if (!script) throw new Error('HLTB game: no page data');
 
       const page = parseJson(script[1], 'game');
       const props = page && page.props && page.props.pageProps;
       const games = props && props.game && props.game.data && props.game.data.game;
       const game = games && games[0];
-      if (!game) return null;
+      if (!game) throw new Error('HLTB game: no game entry');
 
       return {
         steam: String(game.profile_steam || 0),
@@ -296,7 +304,7 @@
       signal: controller.signal,
     })
       .then(function (response) {
-        if (!response.ok) return null;
+        if (!response.ok) throw new Error('Steam appdetails: HTTP ' + response.status);
         return response.json();
       })
       .then(function (json) {
@@ -427,7 +435,7 @@
       });
   }
 
-  function makeRecord(game, page, appid) {
+  function makeRecord(game, page) {
     const record = {
       id: game.game_id,
       name: (page && page.name) || game.game_name,
@@ -435,7 +443,6 @@
       plus: (page && page.plus) || game.comp_plus,
       full: (page && page.full) || game.comp_100,
     };
-    cacheWrite(appid, record);
     return record;
   }
 
@@ -453,111 +460,145 @@
     });
   }
 
-  function dlcTotal(pool, base, details) {
+  function dlcTotal(pool, base, page, details) {
     const prefixes = titlePrefixes(base.name);
     const steamIds = ((details && details.dlc) || []).map(String);
-    const candidates = pool
-      .filter(function (entry) {
-        const title = normTitle(entry.game_name);
-        return (
-          entry.game_type === 'dlc' &&
-          entry.comp_plus > 0 &&
-          prefixes.some(function (prefix) { return title.indexOf(prefix) === 0; })
-        );
-      })
-      .slice(0, 6);
+    const pageSteam = page
+      ? [page.steam, page.steamAlt].filter(function (id) { return id && id !== '0'; })
+      : [];
+
+    // The matched record can be a remaster/edition while HLTB DLC records point
+    // at the plain base entry, so accept the base id from the pool when it is
+    // the same Steam app or the base title of this record.
+    const baseIds = new Set([String(base.id)]);
+    if (page && page.parent && page.parent !== '0') baseIds.add(String(page.parent));
+    const baseTitles = [normTitle(base.name)];
+    prefixes.forEach(function (prefix) { baseTitles.push(prefix.trim()); });
+    pool.forEach(function (entry) {
+      if (!entry || entry.game_type === 'dlc') return;
+      const id = String(entry.game_id);
+      if (baseIds.has(id)) return;
+      const sameSteam =
+        (entry.profile_steam && pageSteam.indexOf(String(entry.profile_steam)) !== -1) ||
+        (entry.profile_steam_alt && pageSteam.indexOf(String(entry.profile_steam_alt)) !== -1);
+      if (sameSteam || baseTitles.indexOf(normTitle(entry.game_name)) !== -1) baseIds.add(id);
+    });
+
+    const candidates = pool.filter(function (entry) {
+      const title = normTitle(entry.game_name);
+      return (
+        entry.game_type === 'dlc' &&
+        entry.comp_plus > 0 &&
+        prefixes.some(function (prefix) { return title.indexOf(prefix) === 0; })
+      );
+    });
 
     return candidates.reduce(function (chain, candidate) {
       return chain.then(function (total) {
-        return hltbGame(candidate.game_id)
-          .catch(function () { return null; })
-          .then(function (page) {
-            if (!page) return total;
-            // Either HLTB says this DLC belongs to our game, or Steam lists it here.
-            const mine =
-              page.parent === String(base.id) ||
-              (page.steam !== '0' && steamIds.indexOf(page.steam) !== -1);
-            return mine ? total + (page.plus || candidate.comp_plus) : total;
-          });
+        return hltbGame(candidate.game_id).then(function (dlcPage) {
+          // Either HLTB says this DLC belongs to our game (or its base entry),
+          // or Steam lists it here.
+          const mine =
+            baseIds.has(String(dlcPage.parent)) ||
+            (dlcPage.steam !== '0' && steamIds.indexOf(dlcPage.steam) !== -1);
+          return mine ? total + (dlcPage.plus || candidate.comp_plus) : total;
+        });
       });
     }, Promise.resolve(0));
   }
 
   async function resolveHltb(appid) {
-    const details = await steamDetails(appid).catch(function () { return null; });
+    const details = await steamDetails(appid);
     const kind = details && details.type;
-    if (kind && kind !== 'game' && kind !== 'dlc') return null;
+    if (kind && kind !== 'game' && kind !== 'dlc') return { status: 'empty' };
     const wantsDlc = kind === 'dlc';
 
     const name = cleanName(details && details.name) || getGameName();
-    if (!name || SKIP_NAME.test(name)) return null;
+    if (!name || SKIP_NAME.test(name)) return { status: 'empty' };
 
     const year = yearFrom(details && details.release_date && details.release_date.date);
     const pool = await gatherCandidates(name);
-    if (!pool.length) return null;
+    if (!pool.length) return { status: 'empty' };
 
     const ranked = rankCandidates(pool, name, year).filter(function (candidate) {
       return wantsDlc ? candidate.game.game_type === 'dlc' : candidate.game.game_type !== 'dlc';
     });
-    if (!ranked.length) return null;
+    if (!ranked.length) return { status: 'empty' };
 
     // Two passes: the base entry is known long before the DLC total is summed,
     // so the first rows are handed to the page right away instead of waiting for
     // the slower DLC lookups.
     async function finish(game, page) {
-      const record = makeRecord(game, page, appid);
+      const record = makeRecord(game, page);
       publish(record, false);
 
-      if (!wantsDlc && record.main) {
+      let cacheable = true;
+      if (wantsDlc) {
+        record.all = 0;
+      } else if (record.main) {
         try {
-          const extra = await dlcTotal(pool, record, details);
+          const extra = await dlcTotal(pool, record, page, details);
           // 0 means "checked, there is none"; a missing key means "not known yet",
           // which keeps the row from flickering while the DLC pass is running.
           record.all = extra > 0 ? extra : 0;
         } catch (error) {
-          /* unknown: leave "All DLC" alone rather than claiming there is none */
+          // Unknown: leave "All DLC" and the cached record alone rather than
+          // claiming there is none.
+          cacheable = false;
         }
       }
 
-      cacheWrite(appid, record);
-      publish(record, true);
-      return record;
+      // Only replace the cached numbers once the DLC pass is done, so a failed
+      // pass keeps the previously saved "all" value for the next visit.
+      if (cacheable) {
+        cacheWrite(appid, record);
+        publish(record, true);
+      }
+      return { status: 'ok', record: record };
     }
 
     let linkedElsewhere = false;
 
     for (const candidate of ranked.slice(0, 3)) {
-      const page = await hltbGame(candidate.game.game_id).catch(function () { return null; });
-      if (!page) continue;
+      const page = await hltbGame(candidate.game.game_id);
       if (page.steam === appid || page.steamAlt === appid) return finish(candidate.game, page);
       if (page.steam !== '0' || page.steamAlt !== '0') linkedElsewhere = true;
     }
 
     // Candidates that know their Steam app id but point at another one are a
     // different release: a title match there would show the wrong playtime.
-    if (linkedElsewhere) return null;
+    if (linkedElsewhere) return { status: 'empty' };
 
     // Pages without a Steam link can only be trusted when the title matches exactly.
     const best = ranked[0];
     const confident = best && best.exact && (best.yearDiff === null || best.yearDiff <= 1);
-    return confident ? finish(best.game, null) : null;
+    return confident ? finish(best.game, null) : { status: 'empty' };
   }
 
   let lookup = null;
 
   // Stale-while-revalidate: the numbers kept from the last visit are painted
   // straight away and a full lookup always runs behind them. renderTimes() only
-  // patches values that changed, so a match that is still valid does not flicker,
-  // and a failed or empty re-check leaves the shown numbers alone instead of
-  // blanking the column.
+  // patches values that changed, so a match that is still valid does not flicker.
+  // A final empty answer clears the cache and the rows; a failed re-check keeps
+  // both.
   function getHltb(appid) {
     const known = cacheRead(appid);
 
     if (!lookup) {
-      lookup = resolveHltb(appid).catch(function (error) {
-        console.debug('[steam-hltb]', error && (error.message || error));
-        return null;
-      });
+      lookup = resolveHltb(appid)
+        .then(function (result) {
+          if (result.status === 'empty') {
+            cacheRemove(appid);
+            clearTimes();
+            return null;
+          }
+          return result.record;
+        })
+        .catch(function (error) {
+          console.debug('[steam-hltb]', error && (error.message || error));
+          return null;
+        });
     }
 
     return known ? Promise.resolve(known) : lookup;
@@ -626,6 +667,14 @@
       localStorage.setItem(MC_CACHE_PREFIX + appid, JSON.stringify(record));
     } catch (error) {
       /* private mode or quota: the row just gets fetched again next time */
+    }
+  }
+
+  function mcCacheRemove(appid) {
+    try {
+      localStorage.removeItem(MC_CACHE_PREFIX + appid);
+    } catch (error) {
+      /* private mode or quota: nothing to clear */
     }
   }
 
@@ -706,10 +755,7 @@
 
     const verified = [];
     for (const slug of slugs) {
-      const page = await mcPage(slug).catch(function (error) {
-        console.debug('[steam-mc]', error && (error.message || error));
-        return null;
-      });
+      const page = await mcPage(slug);
       if (!page) continue;
       if (normTitle(page.title) !== target) continue;
       if (page.pcYear !== year) continue;
@@ -739,8 +785,8 @@
   }
 
   async function resolveMetacritic(appid) {
-    const details = await steamDetails(appid).catch(function () { return null; });
-    if (!details || details.type !== 'game') return null;
+    const details = await steamDetails(appid);
+    if (!details || details.type !== 'game') return { status: 'empty' };
 
     const source = details.metacritic;
     const slug = source ? metacriticSlug(source.url) : '';
@@ -754,45 +800,72 @@
         if (partial) publishMetacritic(partial, false);
       }
 
-      const page = await mcPage(slug).catch(function (error) {
+      let page;
+      try {
+        page = await mcPage(slug);
+      } catch (error) {
         console.debug('[steam-mc]', error && (error.message || error));
-        return null;
-      });
-      if (!page) return mcRecord(source, details, null, slug);
+        // Network/HTTP failure is transient: keep the cached row when there is
+        // one; without a cache, Steam's own critic score is still usable.
+        if (mcCacheRead(appid)) throw error;
+        const partial =
+          typeof source.score === 'number' ? mcRecord(source, details, null, slug) : null;
+        if (partial) return { status: 'ok', record: partial };
+        throw error;
+      }
+
+      if (!page) {
+        // The composer answered with no scores at all: the old cache is stale.
+        mcCacheRemove(appid);
+        const partial =
+          typeof source.score === 'number' ? mcRecord(source, details, null, slug) : null;
+        if (partial) {
+          publishMetacritic(partial, true);
+          return { status: 'ok', record: partial };
+        }
+        return { status: 'empty' };
+      }
 
       const record = mcRecord(source, details, page, slug);
-      if (!record) return null;
+      if (!record) return { status: 'empty' };
       mcCacheWrite(appid, record);
       publishMetacritic(record, true);
-      return record;
+      return { status: 'ok', record: record };
     }
 
-    const found = await mcFindByTitle(details).catch(function (error) {
-      console.debug('[steam-mc]', error && (error.message || error));
-      return null;
-    });
-    if (!found) return null;
+    const found = await mcFindByTitle(details);
+    if (!found) return { status: 'empty' };
 
     const record = mcRecord(null, details, found.page, found.slug);
-    if (!record) return null;
+    if (!record) return { status: 'empty' };
     mcCacheWrite(appid, record);
     publishMetacritic(record, true);
-    return record;
+    return { status: 'ok', record: record };
   }
 
   let mcLookup = null;
 
   // Same stale-while-revalidate contract as HLTB: cached scores are painted at
   // once, the Metacritic re-check always runs behind them, and a failed check
-  // leaves the numbers on screen instead of blanking the row.
+  // leaves the numbers on screen instead of blanking the row. A final empty
+  // answer deletes the cache and the row.
   function getMetacritic(appid) {
     const known = mcCacheRead(appid);
 
     if (!mcLookup) {
-      mcLookup = resolveMetacritic(appid).catch(function (error) {
-        console.debug('[steam-mc]', error && (error.message || error));
-        return null;
-      });
+      mcLookup = resolveMetacritic(appid)
+        .then(function (result) {
+          if (result.status === 'empty') {
+            mcCacheRemove(appid);
+            clearMetacritic();
+            return null;
+          }
+          return result.record;
+        })
+        .catch(function (error) {
+          console.debug('[steam-mc]', error && (error.message || error));
+          return null;
+        });
     }
 
     return known ? Promise.resolve(known) : mcLookup;
@@ -1007,6 +1080,24 @@
 
     const pill = document.getElementById(PILL_ID);
     if (pill && !pill.hasAttribute('href')) pill.remove();
+  }
+
+  // A final empty answer removes every HLTB row, including previously filled ones.
+  function clearTimes() {
+    ROW_ORDER.forEach(function (id) {
+      const row = document.getElementById(id);
+      if (row) row.remove();
+    });
+
+    GRID_ORDER.forEach(function (id) {
+      const cell = document.getElementById(id);
+      if (cell) cell.remove();
+      const caption = document.getElementById(id + '-label');
+      if (caption) caption.remove();
+    });
+
+    const pill = document.getElementById(PILL_ID);
+    if (pill) pill.remove();
   }
 
   function renderTimes(record, final) {
@@ -1354,6 +1445,20 @@
 
     const pill = document.getElementById(MC_PILL_ID);
     if (pill && !pill.hasAttribute('href')) pill.remove();
+  }
+
+  // A final empty answer removes the Metacritic row, including a filled one.
+  function clearMetacritic() {
+    const row = document.getElementById(MC_ROW_ID);
+    if (row) row.remove();
+
+    const cell = document.getElementById(MC_GRID_ID);
+    if (cell) cell.remove();
+    const caption = document.getElementById(MC_GRID_ID + '-label');
+    if (caption) caption.remove();
+
+    const pill = document.getElementById(MC_PILL_ID);
+    if (pill) pill.remove();
   }
 
   function renderMetacritic(record, final) {

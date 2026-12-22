@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         StoryGraph → Флибуста / Z-Library
 // @namespace    https://github.com/ripxsip/web-userscripts
-// @version      1.0.1
+// @version      1.0.2
 // @downloadURL  https://raw.githubusercontent.com/ripxsip/web-userscripts/main/storygraph-download.user.js
 // @updateURL    https://raw.githubusercontent.com/ripxsip/web-userscripts/main/storygraph-download.user.js
 // @description  Adds download buttons to a StoryGraph book page: the Russian edition on Flibusta (the Russian title is found automatically) and the English one on Z-Library.
@@ -33,18 +33,21 @@
   // signed in. Change this single line when the domain moves.
   const ZLIB = 'https://z-library.sk';
 
-  const CACHE_PREFIX = 'sgbooks2:';
+  const CACHE_PREFIX = 'sgbooks3:';
   const FORMATS = ['fb2', 'epub', 'mobi', 'pdf', 'djvu'];
   // A book counts as "found" only above this score: below it the button falls
   // back to a plain Flibusta search rather than sending the user to a wrong book.
   const ACCEPT = 0.6;
+  // A candidate that already scores this high stops the search: checking the
+  // remaining Wikipedia guesses only costs more slow Flibusta requests.
+  const ENOUGH = 1;
   // A failed lookup is retried after a week: Flibusta is regularly 502-ing under
   // load, and one bad minute must not hide a book forever.
   const MANUAL_TTL = 7 * 24 * 60 * 60 * 1000;
   // Flibusta is regularly slow or 502-ing: bounded requests and one overall
   // deadline keep the panel from spinning for minutes.
-  const FLIB_TIMEOUT = 8000;
-  const LOOKUP_TIMEOUT = 30000;
+  const FLIB_TIMEOUT = 15000;
+  const LOOKUP_TIMEOUT = 60000;
   const AUTHOR_ACCEPT = 0.7;
 
   const ICON =
@@ -101,13 +104,16 @@
   }
 
   // "The Name of the Wind (the Kingkiller Chronicle( Day One))[Hardcover]" has to
-  // become a title a search box accepts.
+  // become a title a search box accepts. StoryGraph also appends the format to
+  // audiobook edition titles ("Sapiens: ... Audiobook edition Audiobook edition").
   function plainTitle(raw) {
     let value = String(raw || '');
     let previous;
     do {
       previous = value;
-      value = value.replace(/\s*[([][^()[\]]*[)\]]/g, ' ');
+      value = value
+        .replace(/\s*[([][^()[\]]*[)\]]/g, ' ')
+        .replace(/\s*(?:audiobook|audio)\s+edition\b/gi, ' ');
     } while (value !== previous);
     return cleanText(value.replace(/\s*[-–—:,]\s*$/, ''));
   }
@@ -133,6 +139,35 @@
       if (right.has(token)) shared += 1;
     });
     return shared / Math.max(left.size, right.size);
+  }
+
+  // Flibusta uploads often keep the original title in brackets or parentheses
+  // ("Пепел и сталь [Mistborn: The Final Empire-ru]"), so the English title can
+  // find a book that was localized under a completely different Russian name.
+  function bracketParts(raw) {
+    return String(raw || '').match(/\[[^\]]*\]|\([^)]*\)/g) || [];
+  }
+
+  function startsWithTitle(text, prefix) {
+    const hay = normTitle(text);
+    const need = normTitle(prefix);
+    if (!hay || !need) return false;
+    return hay === need || hay.indexOf(need + ' ') === 0;
+  }
+
+  // "Атомные привычки" vs "Атомные привычки. Как приобрести хорошие...": the
+  // translated title is a full token prefix of Flibusta's longer subtitle title.
+  function titlePrefixMatch(a, b) {
+    const left = normTitle(a).split(' ').filter(Boolean);
+    const right = normTitle(b).split(' ').filter(Boolean);
+    if (!left.length || !right.length) return false;
+    const shorter = left.length <= right.length ? left : right;
+    const longer = left.length <= right.length ? right : left;
+    if (shorter.length === longer.length) return false;
+    for (let i = 0; i < shorter.length; i += 1) {
+      if (shorter[i] !== longer[i]) return false;
+    }
+    return true;
   }
 
   // ---------------------------------------------------------------- transport
@@ -174,7 +209,9 @@
       if (run) {
         const remaining = run.deadline - Date.now();
         if (remaining <= 0) {
-          reject(new Error('timeout'));
+          const expired = new Error('timeout');
+          expired.timeout = true;
+          reject(expired);
           return;
         }
         limit = Math.min(limit, remaining);
@@ -198,7 +235,9 @@
           settle(reject, new Error('network'));
         },
         ontimeout: function () {
-          settle(reject, new Error('timeout'));
+          const error = new Error('timeout');
+          error.timeout = true;
+          settle(reject, error);
         },
         onabort: function () {
           settle(reject, run && run.cancelled ? cancelledError() : new Error('aborted'));
@@ -251,6 +290,7 @@
       } catch (error) {
         if (error && error.cancelled) throw error;
         last = error;
+        if (error && error.timeout && opts.retryTimeout === false) break;
       }
     }
     throw last || new Error('request failed');
@@ -259,10 +299,15 @@
   // Flibusta is a small server: its requests go through one queue with a gap.
   let flibQueue = Promise.resolve();
 
-  function flibGet(url, run) {
+  function flibGet(url, run, options) {
+    const opts = typeof options === 'number' ? { attempts: options } : options || {};
     const queued = flibQueue.then(function () {
       if (run && run.cancelled) throw cancelledError();
-      return getText(url, FLIB_TIMEOUT, { attempts: 2, run: run }).finally(function () {
+      return getText(url, FLIB_TIMEOUT, {
+        attempts: opts.attempts || 2,
+        retryTimeout: opts.retryTimeout,
+        run: run,
+      }).finally(function () {
         return run && run.cancelled ? undefined : sleep(250);
       });
     });
@@ -272,8 +317,23 @@
 
   // ---------------------------------------------------------------- ru title
 
+  function decodeEntities(raw) {
+    return String(raw || '')
+      .replace(/&#x([0-9a-f]+);/gi, function (_, hex) {
+        return String.fromCharCode(parseInt(hex, 16));
+      })
+      .replace(/&#(\d+);/g, function (_, code) {
+        return String.fromCharCode(parseInt(code, 10));
+      })
+      .replace(/&quot;/g, '"')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+  }
+
   function stripTags(raw) {
-    return cleanText(String(raw || '').replace(/<[^>]+>/g, ''));
+    return cleanText(decodeEntities(String(raw || '').replace(/<[^>]+>/g, '')));
   }
 
   // One section of Flibusta's search page. Every heading ends where the next one
@@ -373,9 +433,9 @@
     return books;
   }
 
-  async function flibSearch(query, run) {
+  async function flibSearch(query, run, options) {
     const url = FLIB + '/booksearch?ask=' + encodeURIComponent(query) + '&chs=on&cha=on&chb=on';
-    return parseSearch(await flibGet(url, run));
+    return parseSearch(await flibGet(url, run, options));
   }
 
   // Flibusta has no ISBN search (its advanced form knows title, author, series,
@@ -424,9 +484,12 @@
       })
       .map(function (name, index) {
         const plain = String(name).replace(/\s*\([^)]*\)\s*$/, '');
-        let score = 0;
-        if (refNorm && normTitle(plain) === refNorm) score = 2;
-        else if (refNorm) score = similarity(plain, reference);
+        let score = refNorm ? similarity(name, reference) : 0;
+        if (refNorm && normTitle(plain) === refNorm) {
+          score = Math.max(score, 1);
+          // "Хоббит (кинотрилогия)" is not the book titled "Хоббит".
+          if (plain === name) score = 2;
+        }
         return { name: name, index: index, score: score };
       })
       .sort(function (a, b) {
@@ -435,6 +498,20 @@
       .map(function (entry) {
         return entry.name;
       });
+  }
+
+  // Wikipedia search for a book title also returns films, games and years;
+  // they are useless as Flibusta book queries and only waste slow requests.
+  function plausibleWikiTitle(name) {
+    const value = String(name || '');
+    if (
+      /\((?:[^)]*(?:фильм|сериал|телесериал|мульт|кино|мюзикл|опер|балет|песн|альбом|игр|преми|олимпи)[^)]*)\)\s*$/i.test(
+        value
+      )
+    ) {
+      return false;
+    }
+    return !/^(?:\d{4}\s+год|летние олимпийские игры|зимние олимпийские игры)(?:\s|$)/i.test(value);
   }
 
   const NAME_PARTICLES = [
@@ -511,7 +588,14 @@
 
   function authorMatches(bookAuthor, authorRu) {
     if (!bookAuthor || !authorRu) return false;
-    return surnameSimilarity(bookAuthor, authorRu) >= AUTHOR_ACCEPT;
+    const surnameScore = surnameSimilarity(bookAuthor, authorRu);
+    const givenScore = givenNameSimilarity(bookAuthor, authorRu);
+    if (surnameScore >= 1) return true;
+    if (surnameScore >= AUTHOR_ACCEPT) return givenScore >= 0.5;
+    // Transliteration can diverge more than one letter (Flibusta has «Энди Уир»,
+    // while the translator gives «Энди Вейр»). An exact first name plus a
+    // lingering surname resemblance is still the same author.
+    return surnameScore >= 0.2 && givenScore >= 0.9;
   }
 
   function authorRank(candidateName, authorRu) {
@@ -520,15 +604,24 @@
     return surnameScore * 0.85 + givenNameSimilarity(candidateName, authorRu) * 0.15;
   }
 
-  function pick(candidates, books, authorRu) {
-    let best = null;
+  function pickMatches(candidates, books, authorRu) {
     const knownAuthor = !!normTitle(authorRu);
+    const ranked = [];
+    const seen = {};
 
     books.forEach(function (book) {
       const matches = knownAuthor ? authorMatches(book.author, authorRu) : false;
       if (knownAuthor && !matches) return;
+      let best = 0;
       candidates.forEach(function (candidate) {
-        const score = similarity(book.title, candidate.text);
+        let score = similarity(book.title, candidate.text);
+        if (score < 0.9 && titlePrefixMatch(book.title, candidate.text)) score = 0.9;
+        if (candidate.original) {
+          const matchedBracket = bracketParts(book.title).some(function (part) {
+            return startsWithTitle(part.slice(1, -1), candidate.text);
+          });
+          if (matchedBracket) score = Math.max(score, 0.95);
+        }
         if (!score) return;
         // Wikipedia titles need author verification even when the author is
         // unknown; a translation is trusted only when there is no author to check.
@@ -537,11 +630,25 @@
         // Between two equally named uploads the plain one is the better default.
         const tags = (String(book.title).match(/\[[^\]]*\]/g) || []).length;
         const total = score + (matches ? 0.15 : 0) - tags * 0.03;
-        if (!best || total > best.score) best = { book: book, score: total };
+        if (total > best) best = total;
       });
+      if (!best) return;
+      if (seen[book.id] !== undefined) {
+        if (best > ranked[seen[book.id]].score) ranked[seen[book.id]].score = best;
+        return;
+      }
+      seen[book.id] = ranked.length;
+      ranked.push({ book: book, score: best });
     });
 
-    return best;
+    ranked.sort(function (a, b) {
+      return b.score - a.score;
+    });
+    return ranked;
+  }
+
+  function pick(candidates, books, authorRu) {
+    return pickMatches(candidates, books, authorRu)[0] || null;
   }
 
   // Russian transliteration varies (Герберт/Херберт, Толкин/Толкиен), while
@@ -573,7 +680,7 @@
     let ranked = [];
     for (const query of queries) {
       if (run && run.cancelled) throw cancelledError();
-      const found = await flibSearch(query, run);
+      const found = await flibSearch(query, run, { attempts: 2, retryTimeout: false });
       ranked = found.authors
         .map(function (author) {
           return { author: author, score: authorRank(author.name, authorRu) };
@@ -603,6 +710,9 @@
       const books = parseAuthorBooks(html, entry.author.name);
       const hit = pick(candidates, books, authorRu);
       if (hit && (!best || hit.score > best.score)) best = hit;
+      // The first ranked author is enough once a plausible book matches; the
+      // second author page is only a costly fallback.
+      if (hit && hit.score >= ACCEPT) break;
     }
     if (!best && lastError) throw lastError;
     return best;
@@ -610,14 +720,15 @@
 
   // Formats are read off the book page: only it knows whether this upload has
   // epub or just fb2.
-  async function bookFormats(id, run) {
-    const html = await flibGet(FLIB + '/b/' + id, run);
+  async function bookFormats(id, run, attempts) {
+    const html = await flibGet(FLIB + '/b/' + id, run, attempts);
     const formats = [];
 
     function addFormat(raw) {
-      let format = String(raw || '').trim().toLowerCase();
-      format = format.split('/').pop().split(/\s+/)[0];
-      if (FORMATS.indexOf(format) !== -1 && formats.indexOf(format) === -1) formats.push(format);
+      const text = String(raw || '').toLowerCase();
+      FORMATS.forEach(function (format) {
+        if (formats.indexOf(format) === -1 && text.indexOf(format) !== -1) formats.push(format);
+      });
     }
 
     // Logged-in pages hide the direct format links in a <select id="useropt">.
@@ -637,6 +748,12 @@
     let match;
     while ((match = linkRe.exec(html))) {
       addFormat(match[1]);
+    }
+
+    // A single-format upload (often PDF) has only /download + "(скачать pdf)".
+    const downloadRe = new RegExp('href="/b/' + safeId + '/download"[^>]*>([\\s\\S]*?)<\\/a>', 'gi');
+    while ((match = downloadRe.exec(html))) {
+      addFormat(stripTags(match[1]));
     }
 
     return formats.sort(function (a, b) {
@@ -677,22 +794,25 @@
     const candidates = [];
     let incomplete = false;
 
-    function add(text, strict) {
+    function add(text, strict, original) {
       const value = cleanText(text);
       if (!value) return;
       const normalized = normTitle(value);
       for (let i = 0; i < candidates.length; i += 1) {
         if (normTitle(candidates[i].text) === normalized) {
           if (!strict) candidates[i].strict = false;
+          if (original) candidates[i].original = true;
           return;
         }
       }
-      candidates.push({ text: value, strict: strict });
+      candidates.push({ text: value, strict: strict, original: !!original });
     }
 
     // An edition already published in Russian hands us the title for free.
     const russianEdition = /russian|русск/i.test(book.language);
-    if (russianEdition) add(base, false);
+    const baseHasLatin = /[A-Za-z]/.test(base);
+    const authorHasLatin = /[A-Za-z]/.test(book.author || '');
+    if (russianEdition) add(base, false, true);
 
     const [wiki, translatedRaw, authorRuRaw] = await Promise.all([
       russianEdition
@@ -702,71 +822,91 @@
             incomplete = true;
             return [];
           }),
-      translate(base, run).catch(function (error) {
-        if (error && error.cancelled) throw error;
-        incomplete = true;
-        return '';
-      }),
-      translate(book.author, run).catch(function (error) {
-        if (error && error.cancelled) throw error;
-        incomplete = true;
-        return '';
-      }),
+      baseHasLatin
+        ? translate(base, run).catch(function (error) {
+            if (error && error.cancelled) throw error;
+            incomplete = true;
+            return '';
+          })
+        : Promise.resolve(base),
+      authorHasLatin
+        ? translate(book.author, run).catch(function (error) {
+            if (error && error.cancelled) throw error;
+            incomplete = true;
+            return '';
+          })
+        : Promise.resolve(book.author),
     ]);
     const translated = cleanText(translatedRaw);
     const authorRu = cleanText(authorRuRaw);
-    const manualQuery = translated || base;
+    const wikiHits = rankWikiHits(wiki, translated || base).filter(plausibleWikiTitle);
+    const manualQuery = translated || wikiHits[0] || base;
 
-    rankWikiHits(wiki, translated || base)
-      .slice(0, 2)
-      .forEach(function (title) {
-        add(title, true);
-      });
     add(translated, false);
     // "Дюна: Мессия Дюны" — the part before the colon is what Flibusta usually
     // stores as the title.
     const short = translated.split(/\s*[:–—]\s*/)[0];
     if (short && short !== translated) add(short, false);
+    add(base, false, true);
+    wikiHits.slice(0, 2).forEach(function (title) {
+      add(title, true);
+    });
 
-    const pool = candidates.slice(0, 3);
+    const pool = candidates.slice(0, 5);
     const books = [];
-    let answered = false;
-    let flibFailed = false;
+    const seenIds = {};
+    const tried = [];
+    let matches = [];
+
     for (const candidate of pool) {
       if (run && run.cancelled) throw cancelledError();
+      tried.push(candidate);
       try {
-        books.push.apply(books, (await flibSearch(candidate.text, run)).books);
-        answered = true;
+        // A timed-out search gets one attempt; the next candidate may answer
+        // faster than waiting another 15 seconds for the same query.
+        const found = await flibSearch(candidate.text, run, {
+          attempts: 2,
+          retryTimeout: false,
+        });
+        found.books.forEach(function (item) {
+          if (!seenIds[item.id]) {
+            seenIds[item.id] = true;
+            books.push(item);
+          }
+        });
       } catch (error) {
         if (error && error.cancelled) throw error;
-        // Flibusta unreachable now: hammering it with the remaining candidates and
-        // the author fallback only keeps the panel spinning for half a minute.
         incomplete = true;
-        flibFailed = true;
-        break;
+        // Another candidate can still answer quickly; only give up early when
+        // the overall deadline is nearly spent.
+        if (run && run.deadline - Date.now() < 4000) break;
+        continue;
       }
+      matches = pickMatches(tried, books, authorRu);
+      if (matches.length && matches[0].score >= ENOUGH) break;
     }
 
-    if (!answered) {
-      return {
-        manual: true,
-        query: manualQuery,
-        transient: true,
-      };
-    }
-
-    let best = pick(pool, books, authorRu);
-    if ((!best || best.score < ACCEPT) && !flibFailed && authorRu) {
+    const hasTime = !run || run.deadline - Date.now() > 3000;
+    if ((!matches.length || matches[0].score < ACCEPT) && authorRu && hasTime) {
       try {
         const viaAuthor = await resolveViaAuthor(pool, authorRu, run);
-        if (viaAuthor && (!best || viaAuthor.score > best.score)) best = viaAuthor;
+        if (viaAuthor && (!matches.length || viaAuthor.score > matches[0].score)) {
+          matches = [viaAuthor].concat(
+            matches.filter(function (entry) {
+              return entry.book.id !== viaAuthor.book.id;
+            })
+          );
+        }
       } catch (error) {
         if (error && error.cancelled) throw error;
         incomplete = true;
       }
     }
 
-    if (!best || best.score < ACCEPT) {
+    const viable = matches.filter(function (entry) {
+      return entry.score >= ACCEPT;
+    });
+    if (!viable.length) {
       // "Flibusta answered and has nothing" is a result worth remembering.
       // An incomplete lookup (network/HTTP error) is not: caching that would hide
       // the book for a week after one bad minute.
@@ -777,14 +917,35 @@
       };
     }
 
-    let formats = [];
-    try {
-      formats = await bookFormats(best.book.id, run);
-    } catch (error) {
-      if (error && error.cancelled) throw error;
-      incomplete = true;
+    // Uploads of the same book share a title, and the first match can be a
+    // PDF-only scan. Walk a few matches and prefer one with an ebook format.
+    const ebookFormats = ['fb2', 'epub', 'mobi'];
+    let chosen = null;
+    let fallback = null;
+    for (let i = 0; i < viable.length && i < 5; i += 1) {
+      if (run && run.cancelled) throw cancelledError();
+      if (run && run.deadline <= Date.now()) break;
+      const entry = viable[i];
+      let formats = [];
+      try {
+        formats = await bookFormats(entry.book.id, run, i < viable.length - 1 ? 1 : 2);
+      } catch (error) {
+        if (error && error.cancelled) throw error;
+        incomplete = true;
+        continue;
+      }
+      if (!formats.length) continue;
+      if (!fallback) fallback = { entry: entry, formats: formats };
+      const hasEbook = formats.some(function (format) {
+        return ebookFormats.indexOf(format) !== -1;
+      });
+      if (hasEbook) {
+        chosen = { entry: entry, formats: formats };
+        break;
+      }
     }
-    if (!formats.length) {
+    if (!chosen) chosen = fallback;
+    if (!chosen) {
       // Never cache a found book without format links: retry on the next visit.
       return {
         manual: true,
@@ -794,11 +955,11 @@
     }
 
     return {
-      id: best.book.id,
-      ru: best.book.title,
-      author: best.book.author,
-      formats: formats,
-      score: Math.round(best.score * 100) / 100,
+      id: chosen.entry.book.id,
+      ru: chosen.entry.book.title,
+      author: chosen.entry.book.author,
+      formats: chosen.formats,
+      score: Math.round(chosen.entry.score * 100) / 100,
     };
   }
 
